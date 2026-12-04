@@ -15,9 +15,7 @@ jobs:
 
       - run: pip install customtkinter pdfplumber reportlab PyPDF2 Pillow pyinstaller
 
-      - run: >
-          pyinstaller --onefile --windowed
-          Existencia_Textos.py
+      - run: pyinstaller --noconfirm Existencia_Textos.spec
 
       - uses: actions/upload-artifact@v4
         with:
