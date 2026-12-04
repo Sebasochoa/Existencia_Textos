@@ -1,19 +1,21 @@
 import customtkinter as ctk
+import tkinter as tk
 from tkinter import filedialog, messagebox
+from PIL import Image, ImageChops, ImageTk
 import textwrap
 import datetime
+import subprocess
 import threading
+import queue
 import io
 import os
 import sys
 import json
 import shutil
 
-# ── Tema ──────────────────────────────────────────────────────────────────────
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("green")
+VERSION = "4.2.1"
 
-# Imports pesados: se cargan en hilo de fondo mientras muestra el splash
+# Las librerías PDF tardan en importarse: se cargan en un hilo mientras se ve la pantalla de carga.
 pdfplumber  = None
 canvas_mod  = None
 letter_size = None
@@ -21,19 +23,29 @@ PdfReader   = None
 PdfWriter   = None
 ImageReader = None
 colors_mod  = None
+pdfium      = None
+error_carga = None
+
 
 def _cargar_librerias():
-    """Se ejecuta en un hilo secundario para no bloquear la UI."""
-    global pdfplumber, canvas_mod, letter_size, PdfReader, PdfWriter, ImageReader, colors_mod
-    import pdfplumber       as _pp;  pdfplumber  = _pp
-    from reportlab.pdfgen import canvas as _c;  canvas_mod  = _c
-    from reportlab.lib.pagesizes import letter as _l; letter_size = _l
-    from PyPDF2 import PdfReader as _PR, PdfWriter as _PW
-    PdfReader = _PR;  PdfWriter = _PW
-    from reportlab.lib.utils import ImageReader as _IR; ImageReader = _IR
-    from reportlab.lib import colors as _col;           colors_mod  = _col
+    global pdfplumber, canvas_mod, letter_size, PdfReader, PdfWriter, ImageReader, colors_mod, pdfium, error_carga
+    try:
+        import pdfplumber as _pp
+        from reportlab.pdfgen import canvas as _c
+        from reportlab.lib.pagesizes import letter as _l
+        from reportlab.lib.utils import ImageReader as _IR
+        from reportlab.lib import colors as _col
+        from PyPDF2 import PdfReader as _PR, PdfWriter as _PW
+        import pypdfium2 as _pdfium
+    except Exception as e:
+        error_carga = e
+        return
+    pdfplumber, canvas_mod, letter_size = _pp, _c, _l
+    ImageReader, colors_mod = _IR, _col
+    PdfReader, PdfWriter = _PR, _PW
+    pdfium = _pdfium
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+
 def ruta_recurso(rel_path):
     try:
         base_path = sys._MEIPASS
@@ -41,9 +53,18 @@ def ruta_recurso(rel_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, rel_path)
 
+
+def abrir_archivo(ruta):
+    if hasattr(os, "startfile"):
+        os.startfile(ruta)
+    else:
+        subprocess.Popen(["xdg-open", ruta])
+
+
 PERFILES_DEFAULT = {
     "600438": {"nombre": "Sebastian Ochoa",  "firma": "600438_firma.png"},
 }
+
 
 def ruta_datos_usuario():
     """Carpeta persistente fuera del .exe (sys._MEIPASS es de solo lectura)."""
@@ -52,12 +73,13 @@ def ruta_datos_usuario():
     os.makedirs(os.path.join(carpeta, "Firmas"), exist_ok=True)
     return carpeta
 
+
 def ruta_perfiles_json():
     return os.path.join(ruta_datos_usuario(), "perfiles.json")
 
+
 def cargar_perfiles():
-    """Carga perfiles.json; si no existe, lo siembra con los perfiles por defecto
-    (copiando también sus firmas desde el recurso empaquetado, si están)."""
+    """Si perfiles.json no existe, lo crea con PERFILES_DEFAULT y copia sus firmas empaquetadas."""
     ruta = ruta_perfiles_json()
     if not os.path.exists(ruta):
         perfiles_sembrados = {}
@@ -76,13 +98,14 @@ def cargar_perfiles():
     with open(ruta, "r", encoding="utf-8") as f:
         return json.load(f)
 
+
 def guardar_perfiles(perfiles):
     with open(ruta_perfiles_json(), "w", encoding="utf-8") as f:
         json.dump(perfiles, f, ensure_ascii=False, indent=2)
 
+
 def agregar_perfil(codigo, nombre, ruta_imagen_firma):
-    """Agrega o edita un perfil: copia la firma a la carpeta persistente y
-    guarda el registro en perfiles.json. Devuelve el diccionario actualizado."""
+    """Copia la firma a la carpeta persistente y guarda el perfil (nuevo o editado)."""
     perfiles = cargar_perfiles()
     _, ext = os.path.splitext(ruta_imagen_firma)
     destino = os.path.join(ruta_datos_usuario(), "Firmas", f"{codigo}_firma{ext or '.png'}")
@@ -93,6 +116,16 @@ def agregar_perfil(codigo, nombre, ruta_imagen_firma):
     PERFILES = perfiles
     return perfiles
 
+
+def renombrar_perfil(codigo, nombre):
+    perfiles = cargar_perfiles()
+    perfiles[codigo]["nombre"] = nombre
+    guardar_perfiles(perfiles)
+    global PERFILES
+    PERFILES = perfiles
+    return perfiles
+
+
 def eliminar_perfil(codigo):
     perfiles = cargar_perfiles()
     if codigo in perfiles:
@@ -102,15 +135,121 @@ def eliminar_perfil(codigo):
     PERFILES = perfiles
     return perfiles
 
-# Se carga una vez al iniciar el módulo; el resto del programa lee de PERFILES.
+
 PERFILES = cargar_perfiles()
 
-libros_detectados   = []
-faltantes_dict      = {}
-botones_libros      = {}
-frames_libros       = {}
-combo_perfiles      = None
-combo_perfiles_caja = None
+CONFIG_DEFAULT = {
+    "tema": "dark",
+    "ultimo_perfil": "",
+    "carpeta_origen": "",
+    "carpeta_destino": "",
+    "vista_previa_abierta": False,
+}
+
+
+def ruta_config_json():
+    return os.path.join(ruta_datos_usuario(), "config.json")
+
+
+def cargar_config():
+    config = dict(CONFIG_DEFAULT)
+    try:
+        with open(ruta_config_json(), "r", encoding="utf-8") as f:
+            config.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if config["tema"] not in ("light", "dark"):
+        config["tema"] = "dark"
+    return config
+
+
+def guardar_config(**cambios):
+    CONFIG.update(cambios)
+    try:
+        with open(ruta_config_json(), "w", encoding="utf-8") as f:
+            json.dump(CONFIG, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass  # perder una preferencia no debe interrumpir el trabajo
+
+
+def carpeta_inicial(clave):
+    carpeta = CONFIG.get(clave) or ""
+    return carpeta if os.path.isdir(carpeta) else None
+
+
+CONFIG = cargar_config()
+
+# Cada color es (tema claro, tema oscuro); CustomTkinter elige según el modo activo.
+PALETA = {
+    "fondo":         ("#F2F5F3", "#111413"),
+    "panel":         ("#FFFFFF", "#1A1F1C"),
+    "panel_alt":     ("#EDF1EE", "#232925"),
+    "campo":         ("#FAFBFA", "#141816"),
+    "borde":         ("#D6DED9", "#2E3632"),
+    "hover_suave":   ("#E7EDE9", "#262D29"),
+    "texto":         ("#16201A", "#E5EBE7"),
+    "texto_suave":   ("#5B6961", "#8D9A93"),
+    "acento":        ("#15803D", "#1A8F47"),
+    "acento_hover":  ("#166534", "#15803D"),
+    "texto_acento":  ("#FFFFFF", "#FFFFFF"),
+    "acento_suave":  ("#DCFCE7", "#15301F"),
+    "acento_texto":  ("#166534", "#86EFAC"),
+    "peligro":       ("#B91C1C", "#DC2626"),
+    "peligro_hover": ("#991B1B", "#B91C1C"),
+    "peligro_fondo": ("#FEE2E2", "#4A1D1D"),
+    "peligro_texto": ("#991B1B", "#FCA5A5"),
+    "aviso_texto":   ("#B45309", "#FBBF24"),
+    "scroll":        ("#C5CEC9", "#38423D"),
+    "scroll_hover":  ("#A9B5AF", "#4B5650"),
+    "switch_off":    ("#AAB5AF", "#3A443F"),
+    "previa_fondo":  ("#E3E8E5", "#0C0F0D"),
+    "previa_sombra": ("#C4CCC7", "#050605"),
+}
+
+# La pantalla de carga usa colores fijos de marca, igual que la imagen que genera el .spec.
+SPLASH_FONDO  = "#0F1A14"
+SPLASH_TEXTO  = "#9FB3A8"
+SPLASH_ACENTO = "#22C55E"
+SPLASH_PISTA  = "#1E3A2A"
+
+# Tonos pastel: con fusión Multiply el texto de abajo sigue negro, como un marcador.
+COLORES_RESALTADO = [
+    ("Amarillo", "#FFE45C"),
+    ("Verde",    "#9BE89B"),
+    ("Celeste",  "#8FD3FF"),
+    ("Rosa",     "#FFA6D2"),
+    ("Naranja",  "#FFC078"),
+]
+
+ESCALA_PREVIA = 3
+
+
+def aplicar_tema():
+    ctk.set_default_color_theme("green")
+    t, p = ctk.ThemeManager.theme, PALETA
+    t["CTk"]["fg_color"] = p["fondo"]
+    t["CTkToplevel"]["fg_color"] = p["fondo"]
+    t["CTkFrame"].update(fg_color=p["panel"], top_fg_color=p["panel_alt"], border_color=p["borde"])
+    t["CTkButton"].update(fg_color=p["acento"], hover_color=p["acento_hover"],
+                          border_color=p["borde"], text_color=p["texto_acento"])
+    t["CTkLabel"]["text_color"] = p["texto"]
+    t["CTkEntry"].update(fg_color=p["campo"], border_color=p["borde"], border_width=1,
+                         text_color=p["texto"], placeholder_text_color=p["texto_suave"])
+    t["CTkTextbox"].update(fg_color=p["campo"], border_color=p["borde"], border_width=1,
+                           text_color=p["texto"], scrollbar_button_color=p["scroll"],
+                           scrollbar_button_hover_color=p["scroll_hover"])
+    t["CTkOptionMenu"].update(fg_color=p["panel_alt"], button_color=p["hover_suave"],
+                              button_hover_color=p["borde"], text_color=p["texto"])
+    t["DropdownMenu"].update(fg_color=p["panel"], hover_color=p["hover_suave"], text_color=p["texto"])
+    t["CTkSwitch"].update(fg_color=p["switch_off"], progress_color=p["acento"],
+                          button_color=("#FFFFFF", "#E5EBE7"), button_hover_color=("#F2F5F3", "#FFFFFF"),
+                          text_color=p["texto"])
+    t["CTkScrollbar"].update(button_color=p["scroll"], button_hover_color=p["scroll_hover"])
+    t["CTkProgressBar"].update(fg_color=p["panel_alt"], progress_color=p["acento"])
+
+
+ctk.set_appearance_mode(CONFIG["tema"])
+aplicar_tema()
 
 
 def agregar_firma_y_nombre(can, perfil_id, y_firma=325):
@@ -119,8 +258,7 @@ def agregar_firma_y_nombre(can, perfil_id, y_firma=325):
         return
     nombre     = perfil["nombre"]
     ruta_firma = perfil["firma"]
-    # Compatibilidad: si "firma" es solo un nombre de archivo (perfil viejo),
-    # se busca en el recurso empaquetado; si es una ruta absoluta, se usa tal cual.
+    # Perfiles viejos guardan solo el nombre del archivo: se busca en el recurso empaquetado.
     if not os.path.isabs(ruta_firma):
         ruta_firma = ruta_recurso(os.path.join("Firmas", ruta_firma))
     can.setFillColor(colors_mod.black)
@@ -130,40 +268,53 @@ def agregar_firma_y_nombre(can, perfil_id, y_firma=325):
         firma_img = ImageReader(ruta_firma)
         can.drawImage(firma_img, 470, y_firma, width=120, height=40, mask='auto')
 
-def obtener_filas_con_erp(ruta_pdf):
-    filas = []
+
+_cache_analisis = {}
+
+
+def _analizar_con_cache(funcion, ruta_pdf):
+    """Evita volver a parsear el mismo PDF cada vez que se redibuja la vista previa."""
+    if not os.path.isfile(ruta_pdf):
+        raise ValueError(f"No se encontró el archivo:\n{ruta_pdf}")
+    clave = (funcion.__name__, os.path.abspath(ruta_pdf), os.path.getmtime(ruta_pdf))
+    if clave not in _cache_analisis:
+        _cache_analisis[clave] = funcion(ruta_pdf)
+    return _cache_analisis[clave]
+
+
+def _leer_existencia(ruta_pdf):
     with pdfplumber.open(ruta_pdf) as pdf:
         pagina   = pdf.pages[0]
         tabla    = pagina.extract_table()
         palabras = pagina.extract_words()
-        posiciones = {}
-        for palabra in palabras:
-            if palabra["text"].isdigit() and len(palabra["text"]) == 6 and palabra["text"].startswith("0"):
-                posiciones[palabra["text"]] = palabra["top"]
-        for fila in tabla[1:]:
-            erp         = fila[1]
-            descripcion = fila[2]
-            total       = int(fila[7]) if fila[7] else 0
-            if erp in posiciones:
-                filas.append({"erp": erp, "descripcion": descripcion, "y": posiciones[erp], "total": total})
-    return filas
+    if not tabla:
+        raise ValueError("No se encontró la tabla de libros. ¿Es un PDF de Existencia de Textos?")
 
-def obtener_y_firma(ruta_pdf):
-    """Ubica la posición real de la línea 'Nombre y Firma' en el PDF fuente,
-    para no depender de un cálculo por cantidad de filas. Si no la encuentra,
-    devuelve None y el llamador debe usar un valor por defecto."""
-    with pdfplumber.open(ruta_pdf) as pdf:
-        pagina   = pdf.pages[0]
-        palabras = pagina.extract_words()
-        for palabra in palabras:
-            if palabra["text"] in ("Firma", "Nombre"):
-                # +12 aprox. para que el nombre/firma queden pegados encima
-                # de la línea de guiones, con el mismo criterio siempre.
-                return (835 - palabra["top"]) + 16
-    return None
+    posiciones = {p["text"]: p["top"] for p in palabras
+                  if p["text"].isdigit() and len(p["text"]) == 6 and p["text"].startswith("0")}
+    filas = []
+    for fila in tabla[1:]:
+        erp = fila[1]
+        if erp in posiciones:
+            total = int(fila[7]) if fila[7] else 0
+            filas.append({"erp": erp, "descripcion": fila[2], "y": posiciones[erp], "total": total})
 
-def escribir_sobre_pdf(ruta_pdf, salida_pdf, excepciones, perfil_id, comentario):
-    filas  = obtener_filas_con_erp(ruta_pdf)
+    # La línea "Nombre y Firma" se mueve según la cantidad de libros; +16 apoya la firma sobre los guiones.
+    y_firma = next(((835 - p["top"]) + 16 for p in palabras if p["text"] in ("Firma", "Nombre")), None)
+    return {"filas": filas, "y_firma": y_firma}
+
+
+def analizar_existencia(ruta_pdf):
+    return _analizar_con_cache(_leer_existencia, ruta_pdf)
+
+
+def nombre_reporte_existencia(turno):
+    return f"Inventory Report {datetime.datetime.now():%Y%m%d}-{turno}.pdf"
+
+
+def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario):
+    """Devuelve el PDF de Existencia de Textos firmado, en bytes."""
+    datos  = analizar_existencia(ruta_pdf)
     packet = io.BytesIO()
     can    = canvas_mod.Canvas(packet, pagesize=letter_size)
     can.setFont("Helvetica", 8)
@@ -172,26 +323,16 @@ def escribir_sobre_pdf(ruta_pdf, salida_pdf, excepciones, perfil_id, comentario)
     x_faltante = 533
     x_sobrante = 568
 
-    for fila in filas:
+    for fila in datos["filas"]:
         y_corregido = 835 - fila["y"]
-        erp   = fila["erp"]
-        total = fila["total"]
-        if erp in excepciones:
-            valor = int(excepciones[erp])
-            if valor < 0:
-                faltante   = abs(valor)
-                stock_real = total - faltante
-                can.drawString(x_faltante, y_corregido, str(faltante))
-                offset = -4 if stock_real > 100 else (-2 if stock_real > 10 else 0)
-                can.drawString(x_stock_ok + offset, y_corregido, str(stock_real))
-            elif valor > 0:
-                sobrante   = valor
-                stock_real = total + sobrante
-                can.drawString(x_sobrante, y_corregido, str(sobrante))
-                offset = -4 if stock_real > 100 else (-2 if stock_real > 10 else 0)
-                can.drawString(x_stock_ok + offset, y_corregido, str(stock_real))
-        else:
+        valor = int(excepciones.get(fila["erp"], 0))
+        if valor == 0:
             can.drawString(x_stock_ok, y_corregido, "✔")
+            continue
+        stock_real = fila["total"] + valor
+        can.drawString(x_faltante if valor < 0 else x_sobrante, y_corregido, str(abs(valor)))
+        offset = -4 if stock_real > 100 else (-2 if stock_real > 10 else 0)
+        can.drawString(x_stock_ok + offset, y_corregido, str(stock_real))
 
     if comentario:
         can.setFont("Helvetica-Bold", 9)
@@ -203,81 +344,65 @@ def escribir_sobre_pdf(ruta_pdf, salida_pdf, excepciones, perfil_id, comentario)
                 can.drawString(20, y, linea)
                 y -= 12
 
-    y_firma = obtener_y_firma(ruta_pdf)
+    y_firma = datos["y_firma"]
     if y_firma is None:
-        y_firma = 325  # fallback por si el formato del PDF cambia y no se detecta la línea
+        y_firma = 325  # el formato cambió y no se detectó la línea de firma
     agregar_firma_y_nombre(can, perfil_id, y_firma)
     can.save()
     packet.seek(0)
 
-    original = PdfReader(ruta_pdf)
-    overlay  = PdfReader(packet)
-    writer   = PdfWriter()
-    page = original.pages[0]
-    page.merge_page(overlay.pages[0])
+    page = PdfReader(ruta_pdf).pages[0]
+    page.merge_page(PdfReader(packet).pages[0])
+    writer = PdfWriter()
     writer.add_page(page)
-    with open(salida_pdf, "wb") as f:
-        writer.write(f)
+    salida = io.BytesIO()
+    writer.write(salida)
+    return salida.getvalue()
 
-# ── Reporte de Caja (firma) ────────────────────────────────────────────────────
-# Este documento (Reporte de Caja Detallado) es A4 horizontal y, a diferencia de
-# Existencia de Textos, no trae impresa ninguna línea de firma: acá se dibuja el
-# bloque completo (nombre + firma + línea + etiqueta). Como el largo del reporte
-# varía según la cantidad de cobros del día, la posición se ubica dinámicamente
-# al costado del cuadro "RESUMEN FINAL PARA EL ÁREA DE CONTABILIDAD", que siempre
-# está presente y es el punto más fiable de anclar (a diferencia de "Leyenda",
-# que puede quedar muy abajo si el reporte tiene muchas filas).
-#
-# El reporte puede tener más de una página (varía según la cantidad de cobros
-# del día); el resumen, la leyenda y por lo tanto la firma y los comentarios
-# siempre van en la última página, así que todo el anclaje se hace sobre
-# pdf.pages[-1] / original.pages[-1].
+
+# El Reporte de Caja (A4 horizontal) no trae línea de firma: se dibuja completa al costado del
+# cuadro "RESUMEN FINAL PARA EL ÁREA DE CONTABILIDAD", que siempre está en la última página.
 
 def obtener_iniciales(nombre):
     return "".join(p[0].upper() for p in nombre.split() if p)
 
-def obtener_bloque_firma_caja(ruta_pdf):
-    """Ubica el cuadro 'RESUMEN FINAL PARA EL ÁREA DE CONTABILIDAD' en la
-    última página del Reporte de Caja, para poner la firma al costado sin
-    depender de cuánto ocupe el detalle de cobros de arriba. Si no lo
-    encuentra, devuelve None y el llamador usa un fallback."""
+
+def _leer_caja(ruta_pdf):
     with pdfplumber.open(ruta_pdf) as pdf:
-        pagina       = pdf.pages[-1]
-        palabras     = pagina.extract_words()
-        top_cabecera = next((p["top"] for p in palabras if p["text"] == "CONTABILIDAD"), None)
-        filas_total  = [p for p in palabras if p["text"] == "TOTAL"]
-        if top_cabecera is None or not filas_total:
-            return None
-        fila_total = max(filas_total, key=lambda p: p["top"])  # la más abajo = la del resumen
-        banda      = [p for p in palabras if top_cabecera - 2 <= p["top"] <= fila_total["bottom"] + 2]
-        x_derecho  = max(p["x1"] for p in banda)
-        return {"x": x_derecho + 20, "y": pagina.height - top_cabecera}
+        tamanos  = [(p.width, p.height) for p in pdf.pages]
+        palabras = pdf.pages[-1].extract_words()
+    alto = tamanos[-1][1]
 
-def obtener_y_leyenda(ruta_pdf):
-    """Ubica la línea 'Leyenda:' en la última página del Reporte de Caja
-    para escribir los comentarios justo debajo. Si no la encuentra,
-    devuelve None y el llamador usa un fallback."""
-    with pdfplumber.open(ruta_pdf) as pdf:
-        pagina = pdf.pages[-1]
-        for palabra in pagina.extract_words():
-            if palabra["text"].startswith("Leyenda"):
-                return pagina.height - palabra["bottom"]
-    return None
+    ancla = None
+    top_cabecera = next((p["top"] for p in palabras if p["text"] == "CONTABILIDAD"), None)
+    filas_total  = [p for p in palabras if p["text"] == "TOTAL"]
+    if top_cabecera is not None and filas_total:
+        fila_total = max(filas_total, key=lambda p: p["top"])  # la más baja es la del resumen
+        banda = [p for p in palabras if top_cabecera - 2 <= p["top"] <= fila_total["bottom"] + 2]
+        ancla = {"x": max(p["x1"] for p in banda) + 20, "y": alto - top_cabecera}
 
-def firmar_reporte_caja(ruta_pdf, salida_pdf, perfil_id, comentario=""):
-    perfil = PERFILES.get(perfil_id)
-    if not perfil:
-        raise ValueError("Perfil no encontrado")
+    y_leyenda = next((alto - p["bottom"] for p in palabras if p["text"].startswith("Leyenda")), None)
+    return {"tamanos": tamanos, "ancla": ancla, "y_leyenda": y_leyenda}
 
-    with pdfplumber.open(ruta_pdf) as pdf:
-        ancho_pagina = pdf.pages[-1].width
-        alto_pagina  = pdf.pages[-1].height
 
-    ancla = obtener_bloque_firma_caja(ruta_pdf)
-    x, y = (ancla["x"], ancla["y"]) if ancla else (ancho_pagina - 200, 120)  # fallback: esq. inf. derecha
+def analizar_caja(ruta_pdf):
+    return _analizar_con_cache(_leer_caja, ruta_pdf)
 
-    packet = io.BytesIO()
-    can = canvas_mod.Canvas(packet, pagesize=(ancho_pagina, alto_pagina))
+
+def dibujar_resaltados(can, resaltados, alto_pagina):
+    if not resaltados:
+        return
+    can.saveState()
+    can.setBlendMode("Multiply")
+    for r in resaltados:
+        can.setFillColor(colors_mod.HexColor(r["color"]))
+        can.rect(r["x0"], alto_pagina - r["bottom"], r["x1"] - r["x0"], r["bottom"] - r["top"],
+                 stroke=0, fill=1)
+    can.restoreState()
+
+
+def dibujar_firma_caja(can, perfil, ancla, ancho_pagina):
+    x, y = (ancla["x"], ancla["y"]) if ancla else (ancho_pagina - 200, 120)  # sin resumen: esquina inferior derecha
 
     can.setFillColor(colors_mod.black)
     can.setFont("Helvetica", 9)
@@ -295,644 +420,1258 @@ def firmar_reporte_caja(ruta_pdf, salida_pdf, perfil_id, comentario=""):
     can.setFillColor(colors_mod.grey)
     can.drawString(x, y - 58, "Nombre y Firma")
 
-    # Comentarios: se ubican debajo de la línea "Leyenda:" de la última página.
-    if comentario:
-        y_leyenda     = obtener_y_leyenda(ruta_pdf)
-        y_comentario  = (y_leyenda - 18) if y_leyenda is not None else 40  # fallback si no se detecta
-        can.setFillColor(colors_mod.black)
-        can.setFont("Helvetica-Bold", 8)
-        can.drawString(20, y_comentario, "Comentarios:")
-        can.setFont("Helvetica", 8)
-        yy = y_comentario - 12
-        for parrafo in comentario.splitlines():
-            for linea in textwrap.wrap(parrafo, width=140) or [""]:
-                can.drawString(20, yy, linea)
-                yy -= 11
 
+def dibujar_comentario_caja(can, comentario, y_leyenda):
+    y_comentario = (y_leyenda - 18) if y_leyenda is not None else 40  # sin "Leyenda:": pie de página
+    can.setFillColor(colors_mod.black)
+    can.setFont("Helvetica-Bold", 8)
+    can.drawString(20, y_comentario, "Comentarios:")
+    can.setFont("Helvetica", 8)
+    yy = y_comentario - 12
+    for parrafo in comentario.splitlines():
+        for linea in textwrap.wrap(parrafo, width=140) or [""]:
+            can.drawString(20, yy, linea)
+            yy -= 11
+
+
+def construir_caja(ruta_pdf, perfil_id, comentario="", resaltados=()):
+    """Devuelve el Reporte de Caja firmado, en bytes. Los resaltados usan puntos PDF desde arriba."""
+    datos   = analizar_caja(ruta_pdf)
+    tamanos = datos["tamanos"]
+    ultima  = len(tamanos) - 1
+    perfil  = PERFILES.get(perfil_id)
+
+    packet = io.BytesIO()
+    can = canvas_mod.Canvas(packet, pagesize=tamanos[0])
+    for i, (ancho, alto) in enumerate(tamanos):
+        can.setPageSize((ancho, alto))
+        dibujar_resaltados(can, [r for r in resaltados if r["pagina"] == i], alto)
+        if i == ultima:
+            if perfil:
+                dibujar_firma_caja(can, perfil, datos["ancla"], ancho)
+            if comentario:
+                dibujar_comentario_caja(can, comentario, datos["y_leyenda"])
+        can.showPage()
     can.save()
     packet.seek(0)
 
     original = PdfReader(ruta_pdf)
     overlay  = PdfReader(packet)
-    writer   = PdfWriter()
-    ultima   = len(original.pages) - 1
+    con_overlay = {r["pagina"] for r in resaltados} | {ultima}
+    writer = PdfWriter()
     for i, pagina in enumerate(original.pages):
-        if i == ultima:
-            pagina.merge_page(overlay.pages[0])
+        if i in con_overlay:
+            pagina.merge_page(overlay.pages[i])
         writer.add_page(pagina)
-    with open(salida_pdf, "wb") as f:
-        writer.write(f)
+    salida = io.BytesIO()
+    writer.write(salida)
+    return salida.getvalue()
 
-# ── Handlers UI ───────────────────────────────────────────────────────────────
 
-def seleccionar_pdf():
-    ruta = filedialog.askopenfilename(filetypes=[("PDF files", "*.pdf")])
-    if ruta:
-        entry_pdf.delete(0, "end")
-        entry_pdf.insert(0, ruta)
+def renderizar_pdf(datos_pdf, escala):
+    """Rasteriza todas las páginas; devuelve (imágenes PIL, tamaños en puntos)."""
+    doc = pdfium.PdfDocument(datos_pdf)
+    try:
+        imagenes, tamanos = [], []
+        for i in range(len(doc)):
+            pagina = doc[i]
+            tamanos.append(pagina.get_size())
+            imagenes.append(pagina.render(scale=escala).to_pil().convert("RGB"))
+    finally:
+        doc.close()
+    return imagenes, tamanos
 
-def seleccionar_pdf_generico(entry_destino):
-    """Igual que seleccionar_pdf pero reutilizable para cualquier Entry
-    (la usa la vista de Caja para no duplicar el diálogo de archivo)."""
-    ruta = filedialog.askopenfilename(filetypes=[("PDF files", "*.pdf")])
-    if ruta:
-        entry_destino.delete(0, "end")
-        entry_destino.insert(0, ruta)
 
-def cargar_libros():
-    global libros_detectados
-    if pdfplumber is None:
-        messagebox.showwarning("Espera", "Las librerias aun se estan cargando, intentá en unos segundos.")
-        return
-    ruta_pdf = entry_pdf.get()
-    if not ruta_pdf:
-        messagebox.showerror("Error", "Seleccione un PDF primero")
-        return
-    libros_detectados = obtener_filas_con_erp(ruta_pdf)
-    for widget in frame_libros.winfo_children():
-        widget.destroy()
-    botones_libros.clear()
-    frames_libros.clear()
-    columnas = 3
-    for i, libro in enumerate(libros_detectados):
-        fila_grid = i // columnas
-        col_grid  = i % columnas
-        frame_item = ctk.CTkFrame(frame_libros, fg_color="transparent")
-        frame_item.grid(row=fila_grid, column=col_grid, padx=5, pady=5, sticky="ew")
-        frame_libros.grid_columnconfigure(col_grid, weight=1)
-        btn = ctk.CTkButton(
-            frame_item,
-            text=libro["descripcion"],
-            height=36, corner_radius=8,
-            fg_color="transparent", border_width=1,
-            text_color=("gray20", "gray85"),
-            font=ctk.CTkFont(size=11),
-            command=lambda l=libro, f=frame_item: mostrar_input(l, f),
-        )
-        btn.pack(fill="x")
-        botones_libros[libro["erp"]] = btn
-        frames_libros[libro["erp"]]  = frame_item
-    lbl_count.configure(text=f"{len(libros_detectados)} libros cargados")
+class RenderizadorPDF:
+    """Genera vistas previas en un hilo. Por cada clave solo atiende la solicitud más reciente."""
 
-def mostrar_input(libro, frame_item):
-    for widget in frame_item.winfo_children():
-        if isinstance(widget, ctk.CTkEntry):
+    def __init__(self, raiz):
+        self._raiz = raiz
+        self._pendientes = {}
+        self._resultados = queue.Queue()
+        self._condicion = threading.Condition()
+        self._activo = True
+        threading.Thread(target=self._trabajar, daemon=True).start()
+        self._raiz.after(60, self._entregar)
+
+    def solicitar(self, clave, trabajo, al_terminar):
+        with self._condicion:
+            self._pendientes[clave] = (trabajo, al_terminar)
+            self._condicion.notify()
+
+    def detener(self):
+        with self._condicion:
+            self._activo = False
+            self._condicion.notify()
+
+    def _trabajar(self):
+        while True:
+            with self._condicion:
+                while self._activo and not self._pendientes:
+                    self._condicion.wait()
+                if not self._activo:
+                    return
+                clave, (trabajo, al_terminar) = self._pendientes.popitem()
+            try:
+                resultado, error = trabajo(), None
+            except Exception as e:
+                resultado, error = None, e
+            self._resultados.put((clave, al_terminar, resultado, error))
+
+    def _entregar(self):
+        # Tk solo se toca desde el hilo principal: el resultado se recoge acá.
+        while True:
+            try:
+                clave, al_terminar, resultado, error = self._resultados.get_nowait()
+            except queue.Empty:
+                break
+            with self._condicion:
+                obsoleto = clave in self._pendientes
+            if not obsoleto:
+                al_terminar(resultado, error)
+        if self._activo:
+            self._raiz.after(60, self._entregar)
+
+
+def fuente(tamano, negrita=False):
+    return ctk.CTkFont(size=tamano, weight="bold" if negrita else "normal")
+
+
+def tarjeta(master):
+    return ctk.CTkFrame(master, corner_radius=12, border_width=1)
+
+
+def etiqueta_seccion(master, texto):
+    return ctk.CTkLabel(master, text=texto, font=fuente(10, True), text_color=PALETA["texto_suave"])
+
+
+def ajustar_al_ancho(etiqueta, contenedor, margen=0):
+    """Parte el texto en líneas según el ancho disponible en vez de recortarlo."""
+    def ajustar(event):
+        ancho = (event.width - margen) / etiqueta._get_widget_scaling()
+        etiqueta.configure(wraplength=max(ancho, 120))
+    contenedor.bind("<Configure>", ajustar, add="+")
+
+
+def boton_secundario(master, **kwargs):
+    opciones = dict(fg_color="transparent", border_width=1, text_color=PALETA["texto"],
+                    hover_color=PALETA["hover_suave"])
+    opciones.update(kwargs)
+    return ctk.CTkButton(master, **opciones)
+
+
+class VistaPreviaPDF(ctk.CTkFrame):
+    """Páginas renderizadas con zoom y desplazamiento. Con resaltable=True se marcan áreas arrastrando."""
+
+    MARGEN = 18
+    ZOOMS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+
+    def __init__(self, master, mensaje="", resaltable=False, al_cambiar_resaltados=None):
+        super().__init__(master, corner_radius=12, border_width=1)
+        self.resaltable = resaltable
+        self.al_cambiar_resaltados = al_cambiar_resaltados
+        self.resaltados = []
+        self.color_resaltado = COLORES_RESALTADO[0][1]
+        self._mensaje = mensaje
+        self._mensaje_es_aviso = False
+        self._paginas = []
+        self._tamanos = []
+        self._escaladas = {}
+        self._items = []   # por página: (id en el canvas, x, y, ancho, alto, px por punto)
+        self._fotos = []
+        self._zoom = 1.0
+        self._arrastre = None
+        self._redibujo_pendiente = None
+        self._ancho_previo = 0
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        barra = ctk.CTkFrame(self, fg_color="transparent")
+        barra.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(20, 14), pady=(12, 8))
+        barra.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(barra, "VISTA PREVIA").grid(row=0, column=0, sticky="w")
+
+        zoom = ctk.CTkFrame(barra, fg_color="transparent")
+        zoom.grid(row=0, column=1, sticky="e")
+        boton_secundario(zoom, text="−", width=30, height=28, font=fuente(14),
+                         command=lambda: self._cambiar_zoom(-1)).pack(side="left")
+        self._lbl_zoom = ctk.CTkLabel(zoom, text="100%", width=52, font=fuente(11),
+                                      text_color=PALETA["texto_suave"])
+        self._lbl_zoom.pack(side="left")
+        boton_secundario(zoom, text="+", width=30, height=28, font=fuente(14),
+                         command=lambda: self._cambiar_zoom(1)).pack(side="left")
+        boton_secundario(zoom, text="Ajustar", width=70, height=28, font=fuente(11),
+                         command=lambda: self._aplicar_zoom(1.0)).pack(side="left", padx=(8, 0))
+
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, yscrollincrement=20, xscrollincrement=20,
+                                bg=self._color("previa_fondo"))
+        self.canvas.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 12))
+        self._scroll_y = ctk.CTkScrollbar(self, command=self.canvas.yview)
+        self._scroll_y.grid(row=1, column=1, sticky="ns", padx=(2, 6), pady=(0, 12))
+        self._scroll_x = ctk.CTkScrollbar(self, orientation="horizontal", command=self.canvas.xview)
+        self._scroll_x.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self._scroll_x.grid_remove()
+        self.canvas.configure(yscrollcommand=self._scroll_y.set, xscrollcommand=self._scroll_x.set)
+
+        self.canvas.bind("<Configure>", self._al_redimensionar)
+        self.canvas.bind_all("<MouseWheel>", self._rueda, add="+")
+        self.canvas.bind("<Button-4>", self._rueda)
+        self.canvas.bind("<Button-5>", self._rueda)
+        if resaltable:
+            self.canvas.bind("<ButtonPress-1>", self._iniciar_arrastre)
+            self.canvas.bind("<B1-Motion>", self._mover_arrastre)
+            self.canvas.bind("<ButtonRelease-1>", self._terminar_arrastre)
+            self.canvas.bind("<Button-3>", self._quitar_en_punto)
+
+    def _color(self, nombre):
+        return self._apply_appearance_mode(PALETA[nombre])
+
+    def _set_appearance_mode(self, mode_string):
+        super()._set_appearance_mode(mode_string)
+        if hasattr(self, "canvas"):
+            self.canvas.configure(bg=self._color("previa_fondo"))
+            self._redibujar()
+
+    def mostrar_mensaje(self, texto, aviso=False):
+        self._mensaje, self._mensaje_es_aviso = texto, aviso
+        self._paginas, self._tamanos, self._escaladas = [], [], {}
+        self._redibujar()
+
+    def mostrar_paginas(self, imagenes, tamanos):
+        self._paginas, self._tamanos, self._escaladas = imagenes, tamanos, {}
+        self._redibujar()
+
+    def deshacer(self):
+        if self.resaltados:
+            self._refrescar_paginas({self.resaltados.pop()["pagina"]})
+
+    def quitar_resaltados(self):
+        paginas = {r["pagina"] for r in self.resaltados}
+        self.resaltados.clear()
+        self._refrescar_paginas(paginas)
+
+    def _refrescar_paginas(self, paginas):
+        for i in paginas:
+            if i < len(self._items):
+                self._actualizar_pagina(i)
+        if self.al_cambiar_resaltados:
+            self.al_cambiar_resaltados()
+
+    def _al_redimensionar(self, event):
+        if event.width != self._ancho_previo or not self._paginas:
+            self._ancho_previo = event.width
+            if self._redibujo_pendiente:
+                self.after_cancel(self._redibujo_pendiente)
+            self._redibujo_pendiente = self.after(80, self._redibujar)
+
+    def _redibujar(self):
+        self._redibujo_pendiente = None
+        self.canvas.delete("all")
+        self._items, self._fotos = [], []
+        ancho_canvas = max(self.canvas.winfo_width(), 1)
+
+        if not self._paginas:
+            alto_canvas = max(self.canvas.winfo_height(), 1)
+            self.canvas.create_text(ancho_canvas / 2, alto_canvas / 2, text=self._mensaje, justify="center",
+                                    width=max(ancho_canvas - 40, 50), font=("Segoe UI", 11),
+                                    fill=self._color("aviso_texto" if self._mensaje_es_aviso else "texto_suave"))
+            self.canvas.configure(scrollregion=(0, 0, ancho_canvas, alto_canvas), cursor="")
+            self._scroll_x.grid_remove()
             return
-    entry = ctk.CTkEntry(
-        frame_item, width=80, height=30, corner_radius=6,
-        placeholder_text="ej: -2 / +3", font=ctk.CTkFont(size=11),
-    )
-    entry.pack(pady=(4, 0))
 
-    def guardar(event=None):
-        try:
-            valor = int(entry.get())
-            faltantes_dict[libro["erp"]] = valor
-            btn = botones_libros[libro["erp"]]
-            if valor < 0:
-                btn.configure(fg_color="#7f1d1d", text_color="#fca5a5", border_width=0)
-            elif valor > 0:
-                btn.configure(fg_color="#14532d", text_color="#86efac", border_width=0)
-        except Exception:
-            messagebox.showerror("Error", "Ingrese un numero valido (ej: -2 o 3)")
+        ancho_max_pt = max(w for w, _ in self._tamanos)
+        escala = max(ancho_canvas - 2 * self.MARGEN, 100) / ancho_max_pt * self._zoom
+        previas, self._escaladas = self._escaladas, {}
+        y = self.MARGEN
+        ancho_total = 0
+        for i, (w_pt, h_pt) in enumerate(self._tamanos):
+            w, h = max(1, round(w_pt * escala)), max(1, round(h_pt * escala))
+            x = max(self.MARGEN, (ancho_canvas - w) // 2)
+            if (i, w, h) in previas:
+                self._escaladas[(i, w, h)] = previas[(i, w, h)]
+            self.canvas.create_rectangle(x + 3, y + 3, x + w + 3, y + h + 3,
+                                         fill=self._color("previa_sombra"), outline="")
+            foto = ImageTk.PhotoImage(self._componer(i, w, h, escala))
+            item = self.canvas.create_image(x, y, image=foto, anchor="nw")
+            self._fotos.append(foto)
+            self._items.append((item, x, y, w, h, escala))
+            y += h + self.MARGEN
+            ancho_total = max(ancho_total, x + w + self.MARGEN)
 
-    entry.bind("<Return>", guardar)
-    entry.focus()
-
-def abrir_config_perfiles():
-    """Ventana para agregar/editar/eliminar perfiles (código, nombre, firma)."""
-    win = ctk.CTkToplevel()
-    win.title("Perfiles")
-    win.geometry("900x550")
-    win.grab_set()
-
-    ruta_ico = ruta_recurso("Icono.ico")
-    if os.path.exists(ruta_ico):
-        win.after(200, lambda: win.iconbitmap(ruta_ico))
-
-    ctk.CTkLabel(win, text="Perfiles", font=ctk.CTkFont(size=16, weight="bold")).pack(
-        pady=(20, 4), padx=20, anchor="w")
-    ctk.CTkLabel(
-        win, text="Agrega o edita un asesor. El código es el mismo que se usa como Usuario en Campus.",
-        font=ctk.CTkFont(size=11), text_color=("gray45", "gray60"), wraplength=380, justify="left",
-    ).pack(padx=20, anchor="w")
-
-    frame_form = ctk.CTkFrame(win, corner_radius=12)
-    frame_form.pack(fill="x", padx=20, pady=16)
-    frame_form.grid_columnconfigure(0, weight=1)
-
-    entry_codigo = ctk.CTkEntry(frame_form, placeholder_text="Código (ej: 600438)", height=36)
-    entry_codigo.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 8))
-    entry_nombre = ctk.CTkEntry(frame_form, placeholder_text="Nombre completo", height=36)
-    entry_nombre.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
-
-    lbl_firma_sel = ctk.CTkLabel(frame_form, text="Sin imagen seleccionada",
-                                  font=ctk.CTkFont(size=11), text_color=("gray50", "gray50"))
-    ruta_firma_elegida = {"valor": None}
-
-    def elegir_firma():
-        ruta = filedialog.askopenfilename(
-            title="Seleccionar imagen de firma",
-            filetypes=[("Imágenes", "*.png *.jpg *.jpeg")],
-        )
-        if ruta:
-            ruta_firma_elegida["valor"] = ruta
-            lbl_firma_sel.configure(text=os.path.basename(ruta))
-
-    ctk.CTkButton(frame_form, text="Elegir imagen de firma…", height=36,
-                  fg_color="transparent", border_width=1,
-                  command=elegir_firma).grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 4))
-    lbl_firma_sel.grid(row=3, column=0, sticky="w", padx=16, pady=(0, 16))
-
-    def guardar():
-        global PERFILES
-        codigo = entry_codigo.get().strip()
-        nombre = entry_nombre.get().strip()
-        firma  = ruta_firma_elegida["valor"]
-        if not codigo or not nombre:
-            messagebox.showerror("Error", "Ingrese código y nombre", parent=win)
-            return
-        if not firma and codigo not in PERFILES:
-            messagebox.showerror("Error", "Seleccione una imagen de firma", parent=win)
-            return
-        if firma:
-            agregar_perfil(codigo, nombre, firma)
+        self.canvas.configure(scrollregion=(0, 0, max(ancho_total, ancho_canvas), y),
+                              cursor="crosshair" if self.resaltable else "")
+        if ancho_total > ancho_canvas + 1:
+            self._scroll_x.grid()
         else:
-            # Se editó nombre sin cambiar la firma existente
-            perfiles = cargar_perfiles()
-            perfiles[codigo]["nombre"] = nombre
-            guardar_perfiles(perfiles)
-            PERFILES = perfiles
-        refrescar_lista()
-        refrescar_combo_perfiles()
-        entry_codigo.delete(0, "end")
-        entry_nombre.delete(0, "end")
-        ruta_firma_elegida["valor"] = None
-        lbl_firma_sel.configure(text="Sin imagen seleccionada")
+            self._scroll_x.grid_remove()
+            self.canvas.xview_moveto(0)
+        self._lbl_zoom.configure(text=f"{round(self._zoom * 100)}%")
 
-    ctk.CTkButton(frame_form, text="Guardar perfil", height=38,
-                  command=guardar).grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 16))
+    def _componer(self, i, w, h, escala):
+        base = self._escaladas.get((i, w, h))
+        if base is None:
+            base = self._paginas[i].resize((w, h), Image.LANCZOS)
+            self._escaladas[(i, w, h)] = base
+        propios = [r for r in self.resaltados if r["pagina"] == i]
+        if not propios:
+            return base
+        img = base.copy()
+        for r in propios:
+            caja = (max(0, round(r["x0"] * escala)), max(0, round(r["top"] * escala)),
+                    min(w, round(r["x1"] * escala)), min(h, round(r["bottom"] * escala)))
+            if caja[2] <= caja[0] or caja[3] <= caja[1]:
+                continue
+            zona = img.crop(caja)
+            img.paste(ImageChops.multiply(zona, Image.new("RGB", zona.size, r["color"])), caja[:2])
+        return img
 
-    ctk.CTkLabel(win, text="PERFILES EXISTENTES", font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).pack(padx=20, anchor="w")
-    frame_lista = ctk.CTkScrollableFrame(win, height=140)
-    frame_lista.pack(fill="both", expand=True, padx=20, pady=(4, 20))
+    def _actualizar_pagina(self, i):
+        item, _, _, w, h, escala = self._items[i]
+        foto = ImageTk.PhotoImage(self._componer(i, w, h, escala))
+        self._fotos[i] = foto
+        self.canvas.itemconfigure(item, image=foto)
 
-    def refrescar_lista():
-        for w in frame_lista.winfo_children():
-            w.destroy()
-        for codigo, datos in PERFILES.items():
-            fila = ctk.CTkFrame(frame_lista, fg_color="transparent")
-            fila.pack(fill="x", pady=2)
-            ctk.CTkLabel(fila, text=f"{codigo} — {datos['nombre']}",
-                         font=ctk.CTkFont(size=12)).pack(side="left")
+    def _cambiar_zoom(self, paso):
+        actual = min(range(len(self.ZOOMS)), key=lambda k: abs(self.ZOOMS[k] - self._zoom))
+        self._aplicar_zoom(self.ZOOMS[min(max(actual + paso, 0), len(self.ZOOMS) - 1)])
 
-            def hacer_eliminar(cod=codigo):
-                if messagebox.askyesno("Confirmar", f"¿Eliminar el perfil {cod}?", parent=win):
-                    eliminar_perfil(cod)
-                    refrescar_lista()
-                    refrescar_combo_perfiles()
+    def _aplicar_zoom(self, zoom):
+        if zoom == self._zoom:
+            return
+        fx, fy = self.canvas.xview()[0], self.canvas.yview()[0]
+        self._zoom = zoom
+        self._redibujar()
+        self.canvas.xview_moveto(fx)
+        self.canvas.yview_moveto(fy)
 
-            ctk.CTkButton(fila, text="Eliminar", width=70, height=24,
-                          fg_color="#7f1d1d", hover_color="#991b1b",
-                          command=hacer_eliminar).pack(side="right")
-
-    refrescar_lista()
-
-def refrescar_combo_perfiles():
-    for combo in (combo_perfiles, combo_perfiles_caja):
-        if combo is not None:
-            combo.configure(values=list(PERFILES.keys()))
-            if combo.get() not in PERFILES:
-                valores = list(PERFILES.keys())
-                combo.set(valores[0] if valores else "")
-
-def actualizar_turno_botones():
-    seleccionado = turno_var.get()
-    btn_am.configure(
-        fg_color="#1a5e2a" if seleccionado == "AM" else "transparent",
-        text_color="white"  if seleccionado == "AM" else ("gray40", "gray60"),
-        border_width=0      if seleccionado == "AM" else 1,
-    )
-    btn_pm.configure(
-        fg_color="#1a5e2a" if seleccionado == "PM" else "transparent",
-        text_color="white"  if seleccionado == "PM" else ("gray40", "gray60"),
-        border_width=0      if seleccionado == "PM" else 1,
-    )
-    fecha = datetime.datetime.now().strftime("%Y%m%d")
-    lbl_nombre_preview.configure(text=f"Inventory Report {fecha} - {seleccionado}.pdf")
-
-def generar_pdf():
-    if pdfplumber is None:
-        messagebox.showwarning("Espera", "Las librerias aun se estan cargando, intentá en unos segundos.")
-        return
-    ruta_pdf   = entry_pdf.get()
-    perfil_id  = combo_perfiles.get()
-    comentario = entry_comentarios.get("1.0", "end").strip()
-    turno      = turno_var.get()
-    if not ruta_pdf:
-        messagebox.showerror("Error", "Seleccione un PDF")
-        return
-    if perfil_id not in PERFILES:
-        messagebox.showerror("Error", "Seleccione un perfil valido")
-        return
-    fecha          = datetime.datetime.now().strftime("%Y%m%d")
-    nombre_default = f"Inventory Report {fecha}-{turno}.pdf"
-
-    nombre_salida = filedialog.asksaveasfilename(
-        defaultextension=".pdf",
-        filetypes=[("PDF files", "*.pdf")],
-        initialfile=nombre_default,
-        title="Guardar reporte como",
-    )
-
-    if not nombre_salida:
-        return
-
-    escribir_sobre_pdf(ruta_pdf, nombre_salida, faltantes_dict, perfil_id, comentario)
-    lbl_status.configure(
-        text=f"✔  PDF guardado: {os.path.basename(nombre_salida)}",
-        text_color="#86efac"
-    )
-
-def generar_pdf_caja():
-    if pdfplumber is None:
-        messagebox.showwarning("Espera", "Las librerias aun se estan cargando, intentá en unos segundos.")
-        return
-    ruta_pdf   = entry_pdf_caja.get()
-    perfil_id  = combo_perfiles_caja.get()
-    comentario = entry_comentarios_caja.get("1.0", "end").strip()
-    if not ruta_pdf:
-        messagebox.showerror("Error", "Seleccione un PDF")
-        return
-    if perfil_id not in PERFILES:
-        messagebox.showerror("Error", "Seleccione un perfil valido")
-        return
-
-    fecha          = datetime.datetime.now().strftime("%Y%m%d")
-    iniciales      = obtener_iniciales(PERFILES[perfil_id]["nombre"])
-    nombre_default = f"{iniciales} - {fecha}.pdf"
-
-    nombre_salida = filedialog.asksaveasfilename(
-        defaultextension=".pdf",
-        filetypes=[("PDF files", "*.pdf")],
-        initialfile=nombre_default,
-        title="Guardar reporte de caja como",
-    )
-    if not nombre_salida:
-        return
-
-    firmar_reporte_caja(ruta_pdf, nombre_salida, perfil_id, comentario)
-    lbl_status_caja.configure(
-        text=f"✔  PDF guardado: {os.path.basename(nombre_salida)}",
-        text_color="#86efac"
-    )
-
-def mostrar_vista(nombre):
-    """Alterna entre la vista de Existencia de Textos y la de Caja dentro
-    del mismo panel scrollable (mismo lugar en el grid, se oculta la que
-    no corresponde)."""
-    if nombre == "Caja":
-        frame_vista_reporte.grid_remove()
-        frame_vista_caja.grid(row=0, column=0, sticky="nsew")
-    else:
-        frame_vista_caja.grid_remove()
-        frame_vista_reporte.grid(row=0, column=0, sticky="nsew")
-
-
-# ── SPLASH SCREEN ─────────────────────────────────────────────────────────────
-
-def mostrar_splash():
-    splash = ctk.CTkToplevel()
-    splash.overrideredirect(True)           # sin barra de título
-    splash.resizable(False, False)
-
-    ancho, alto = 340, 280
-    sw = splash.winfo_screenwidth()
-    sh = splash.winfo_screenheight()
-    x  = (sw - ancho) // 2
-    y  = (sh - alto)  // 2
-    splash.geometry(f"{ancho}x{alto}+{x}+{y}")
-    splash.configure(fg_color="#1a1a1a")
-
-    # Ícono grande en el splash
-    ruta_ico = ruta_recurso("Icono.png")
-    if os.path.exists(ruta_ico):
+    def _rueda(self, event):
+        # En Windows la rueda puede llegar al widget con foco: se decide por la posición del puntero.
         try:
-            from PIL import Image as PilImage
-            img = PilImage.open(ruta_ico).resize((90, 90))
-            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(90, 90))
-            ctk.CTkLabel(splash, image=ctk_img, text="").pack(pady=(36, 8))
+            if self.winfo_containing(event.x_root, event.y_root) is not self.canvas:
+                return
+        except (KeyError, tk.TclError):
+            return
+        hacia_arriba = event.num == 4 or getattr(event, "delta", 0) > 0
+        paso = -1 if hacia_arriba else 1
+        if event.state & 0x0004:
+            self._cambiar_zoom(-paso)
+        else:
+            self.canvas.yview_scroll(paso * 3, "units")
+        return "break"
+
+    def _pagina_en(self, cx, cy):
+        for i, (_, x, y, w, h, _) in enumerate(self._items):
+            if x <= cx <= x + w and y <= cy <= y + h:
+                return i
+        return None
+
+    def _limitar(self, i, cx, cy):
+        _, x, y, w, h, _ = self._items[i]
+        return min(max(cx, x), x + w), min(max(cy, y), y + h)
+
+    def _iniciar_arrastre(self, event):
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        i = self._pagina_en(cx, cy)
+        self._arrastre = None
+        if i is not None:
+            rect = self.canvas.create_rectangle(cx, cy, cx, cy, outline="#374151", dash=(4, 3), width=2)
+            self._arrastre = {"pagina": i, "x": cx, "y": cy, "rect": rect}
+
+    def _mover_arrastre(self, event):
+        if self._arrastre:
+            cx, cy = self._limitar(self._arrastre["pagina"],
+                                   self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+            self.canvas.coords(self._arrastre["rect"], self._arrastre["x"], self._arrastre["y"], cx, cy)
+
+    def _terminar_arrastre(self, event):
+        arrastre, self._arrastre = self._arrastre, None
+        if not arrastre:
+            return
+        self.canvas.delete(arrastre["rect"])
+        i = arrastre["pagina"]
+        _, x, y, _, _, escala = self._items[i]
+        cx, cy = self._limitar(i, self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+        x0, x1 = sorted((arrastre["x"], cx))
+        y0, y1 = sorted((arrastre["y"], cy))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            return  # fue un clic, no un arrastre
+        self.resaltados.append({
+            "pagina": i, "color": self.color_resaltado,
+            "x0": (x0 - x) / escala, "top": (y0 - y) / escala,
+            "x1": (x1 - x) / escala, "bottom": (y1 - y) / escala,
+        })
+        self._refrescar_paginas({i})
+
+    def _quitar_en_punto(self, event):
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        i = self._pagina_en(cx, cy)
+        if i is None:
+            return
+        _, x, y, _, _, escala = self._items[i]
+        px, py = (cx - x) / escala, (cy - y) / escala
+        for r in reversed(self.resaltados):
+            if r["pagina"] == i and r["x0"] <= px <= r["x1"] and r["top"] <= py <= r["bottom"]:
+                self.resaltados.remove(r)
+                self._refrescar_paginas({i})
+                return
+
+
+class VistaExistencia(ctk.CTkFrame):
+    MENSAJE_SIN_PDF = "Selecciona el PDF de Existencia de Textos para ver la vista previa."
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        self.ruta_cargada = ""
+        self.libros = []
+        self.diferencias = {}
+        self.botones = {}
+        self.frames = {}
+        self.turno = "AM" if datetime.datetime.now().hour < 13 else "PM"
+        self._panel_visible = False
+        self._previa_pendiente = None
+
+        self.grid_rowconfigure(0, weight=1)
+        self.form = ctk.CTkScrollableFrame(self, corner_radius=0, fg_color="transparent")
+        self.form.grid(row=0, column=0, sticky="nsew")
+        self.form.grid_columnconfigure(0, weight=1)
+        self.previa = VistaPreviaPDF(self, mensaje=self.MENSAJE_SIN_PDF)
+
+        self._construir_formulario()
+        self.elegir_turno(self.turno)
+        self._mostrar_panel(CONFIG["vista_previa_abierta"], guardar=False)
+
+    def _construir_formulario(self):
+        f = self.form
+
+        cabecera = ctk.CTkFrame(f, fg_color="transparent")
+        cabecera.grid(row=0, column=0, sticky="ew", padx=32, pady=(32, 20))
+        cabecera.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(cabecera, text="Existencia de Textos", font=fuente(22, True)).grid(
+            row=0, column=0, sticky="w")
+        subtitulo = ctk.CTkLabel(
+            cabecera, text="Selecciona el archivo fuente, marca las diferencias por libro y genera el PDF firmado.",
+            font=fuente(12), text_color=PALETA["texto_suave"], justify="left")
+        subtitulo.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ajustar_al_ancho(subtitulo, cabecera, margen=200)
+        self.btn_previa = boton_secundario(cabecera, text="Vista previa", width=170, height=34,
+                                           command=lambda: self._mostrar_panel(not self._panel_visible))
+        self.btn_previa.grid(row=0, column=1, rowspan=2, sticky="e", padx=(16, 0))
+
+        card_pdf = tarjeta(f)
+        card_pdf.grid(row=1, column=0, sticky="ew", padx=32, pady=(0, 14))
+        card_pdf.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(card_pdf, "ARCHIVO FUENTE").grid(row=0, column=0, columnspan=2, sticky="w",
+                                                          padx=20, pady=(16, 6))
+        self.entry_pdf = ctk.CTkEntry(card_pdf, placeholder_text="Ruta del archivo PDF…", height=40, corner_radius=8)
+        self.entry_pdf.grid(row=1, column=0, sticky="ew", padx=(20, 8), pady=(0, 16))
+        self.entry_pdf.bind("<Return>", lambda e: self.cargar_libros())
+        ctk.CTkButton(card_pdf, text="Buscar", width=110, height=40, corner_radius=8,
+                      command=self.elegir_pdf).grid(row=1, column=1, padx=(0, 20), pady=(0, 16))
+
+        card_libros = tarjeta(f)
+        card_libros.grid(row=2, column=0, sticky="ew", padx=32, pady=(0, 14))
+        card_libros.grid_columnconfigure(0, weight=1)
+        cab_libros = ctk.CTkFrame(card_libros, fg_color="transparent")
+        cab_libros.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
+        cab_libros.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(cab_libros, "LIBROS").grid(row=0, column=0, sticky="w")
+        self.lbl_count = ctk.CTkLabel(cab_libros, text="Sin cargar", font=fuente(11),
+                                      text_color=PALETA["texto_suave"])
+        self.lbl_count.grid(row=0, column=1, padx=12)
+        boton_secundario(cab_libros, text="Recargar", width=100, height=30, corner_radius=8,
+                         command=self.cargar_libros).grid(row=0, column=2)
+        ayuda = ctk.CTkLabel(
+            cab_libros, text="Clic en un libro para ingresar la diferencia  ( negativo = faltante · positivo = sobrante"
+                             " · Enter guarda · Esc cancela · vacío o 0 la quita )",
+            font=fuente(10), text_color=PALETA["texto_suave"], justify="left")
+        ayuda.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ajustar_al_ancho(ayuda, cab_libros)
+        self.frame_libros = ctk.CTkFrame(card_libros, fg_color="transparent")
+        self.frame_libros.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
+        for col in range(3):
+            self.frame_libros.grid_columnconfigure(col, weight=1, uniform="libros")
+        self._mostrar_sin_libros("Elige un PDF para ver sus libros.")
+
+        card_turno = tarjeta(f)
+        card_turno.grid(row=3, column=0, sticky="ew", padx=32, pady=(0, 14))
+        etiqueta_seccion(card_turno, "TURNO").grid(row=0, column=0, sticky="w", padx=20, pady=(16, 10))
+        botones_turno = ctk.CTkFrame(card_turno, fg_color="transparent")
+        botones_turno.grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+        self.btn_am = ctk.CTkButton(botones_turno, text="AM", width=110, height=44, corner_radius=8,
+                                    font=fuente(15, True), command=lambda: self.elegir_turno("AM"))
+        self.btn_am.pack(side="left", padx=(0, 8))
+        self.btn_pm = ctk.CTkButton(botones_turno, text="PM", width=110, height=44, corner_radius=8,
+                                    font=fuente(15, True), command=lambda: self.elegir_turno("PM"))
+        self.btn_pm.pack(side="left")
+        self.lbl_nombre = ctk.CTkLabel(card_turno, text="", font=fuente(11), text_color=PALETA["texto_suave"])
+        self.lbl_nombre.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 16))
+
+        card_opciones = tarjeta(f)
+        card_opciones.grid(row=4, column=0, sticky="ew", padx=32, pady=(0, 14))
+        card_opciones.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(card_opciones, "PERFIL").grid(row=0, column=0, sticky="w", padx=20, pady=(16, 6))
+        self.app.crear_selector_perfil(card_opciones).grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
+        ctk.CTkFrame(card_opciones, height=1, fg_color=PALETA["borde"]).grid(row=2, column=0, sticky="ew", padx=20)
+        etiqueta_seccion(card_opciones, "COMENTARIOS").grid(row=3, column=0, sticky="w", padx=20, pady=(16, 6))
+        self.txt_comentarios = ctk.CTkTextbox(card_opciones, height=90, corner_radius=8, wrap="word")
+        self.txt_comentarios.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
+        self.txt_comentarios.bind("<KeyRelease>", lambda e: self.programar_vista_previa())
+
+        pie = ctk.CTkFrame(f, fg_color="transparent")
+        pie.grid(row=5, column=0, sticky="ew", padx=32, pady=(4, 40))
+        pie.grid_columnconfigure(0, weight=1)
+        self.lbl_estado = ctk.CTkLabel(pie, text="", font=fuente(12), text_color=PALETA["acento_texto"])
+        self.lbl_estado.grid(row=0, column=0, sticky="e", padx=(0, 10))
+        self.btn_abrir = boton_secundario(pie, text="Abrir PDF", width=100, height=36)
+        self.btn_abrir.grid(row=0, column=1, padx=(0, 12))
+        self.btn_abrir.grid_remove()
+        ctk.CTkButton(pie, text="  Generar PDF  →", font=fuente(15, True), height=52, corner_radius=12,
+                      command=self.generar).grid(row=0, column=2)
+
+    def _mostrar_panel(self, visible, guardar=True):
+        self._panel_visible = visible
+        if visible:
+            self.grid_columnconfigure(0, weight=3, uniform="columnas")
+            self.grid_columnconfigure(1, weight=2, uniform="columnas")
+            self.previa.grid(row=0, column=1, sticky="nsew", padx=(0, 24), pady=24)
+            self.btn_previa.configure(text="Ocultar vista previa", fg_color=PALETA["acento_suave"],
+                                      hover_color=PALETA["acento_suave"], text_color=PALETA["acento_texto"],
+                                      border_width=0)
+            self.programar_vista_previa(0)
+        else:
+            self.previa.grid_remove()
+            self.grid_columnconfigure(0, weight=1, uniform="")
+            self.grid_columnconfigure(1, weight=0, uniform="")
+            self.btn_previa.configure(text="Vista previa", fg_color="transparent",
+                                      hover_color=PALETA["hover_suave"], text_color=PALETA["texto"], border_width=1)
+        if guardar:
+            guardar_config(vista_previa_abierta=visible)
+
+    def elegir_pdf(self):
+        ruta = self.app.pedir_pdf("Seleccionar Existencia de Textos")
+        if ruta:
+            self.entry_pdf.delete(0, "end")
+            self.entry_pdf.insert(0, ruta)
+            self.cargar_libros()
+
+    def _mostrar_sin_libros(self, texto):
+        ctk.CTkLabel(self.frame_libros, text=texto, font=fuente(11), text_color=PALETA["texto_suave"]).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=4)
+
+    def cargar_libros(self):
+        ruta = self.entry_pdf.get().strip()
+        if not ruta:
+            self.app.avisar("Seleccione un PDF primero")
+            return
+        try:
+            libros = analizar_existencia(ruta)["filas"]
+        except Exception as e:
+            self.app.mostrar_error("No se pudo leer el PDF", e)
+            return
+
+        self.ruta_cargada = ruta
+        self.libros = libros
+        self.diferencias.clear()
+        self.botones.clear()
+        self.frames.clear()
+        for widget in self.frame_libros.winfo_children():
+            widget.destroy()
+        if not libros:
+            self._mostrar_sin_libros("No se encontraron libros con código ERP en este PDF.")
+
+        for i, libro in enumerate(libros):
+            frame = ctk.CTkFrame(self.frame_libros, fg_color="transparent")
+            frame.grid(row=i // 3, column=i % 3, padx=5, pady=5, sticky="ew")
+            btn = ctk.CTkButton(frame, text=libro["descripcion"], height=36, corner_radius=8, font=fuente(11),
+                                command=lambda l=libro: self.editar_diferencia(l))
+            btn.pack(fill="x")
+            self.botones[libro["erp"]] = btn
+            self.frames[libro["erp"]] = frame
+            self._pintar_libro(libro)
+        self._actualizar_contador()
+        self.programar_vista_previa(0)
+
+    def _pintar_libro(self, libro):
+        valor = self.diferencias.get(libro["erp"], 0)
+        btn = self.botones[libro["erp"]]
+        if valor == 0:
+            btn.configure(text=libro["descripcion"], fg_color="transparent", hover_color=PALETA["hover_suave"],
+                          text_color=PALETA["texto"], border_width=1)
+        elif valor < 0:
+            btn.configure(text=f"{libro['descripcion']}  ·  {valor}", fg_color=PALETA["peligro_fondo"],
+                          hover_color=PALETA["peligro_fondo"], text_color=PALETA["peligro_texto"], border_width=0)
+        else:
+            btn.configure(text=f"{libro['descripcion']}  ·  +{valor}", fg_color=PALETA["acento_suave"],
+                          hover_color=PALETA["acento_suave"], text_color=PALETA["acento_texto"], border_width=0)
+
+    def _actualizar_contador(self):
+        if self.libros:
+            texto = f"{len(self.libros)} libros · {len(self.diferencias)} con diferencia"
+        else:
+            texto = "Sin cargar"
+        self.lbl_count.configure(text=texto)
+
+    def editar_diferencia(self, libro):
+        erp = libro["erp"]
+        frame = self.frames[erp]
+        for widget in frame.winfo_children():
+            if isinstance(widget, ctk.CTkEntry):
+                widget.focus_set()
+                return
+
+        entry = ctk.CTkEntry(frame, width=90, height=30, corner_radius=6, justify="center",
+                             placeholder_text="ej: -2 / +3", font=fuente(11))
+        entry.pack(pady=(4, 0))
+        if erp in self.diferencias:
+            entry.insert(0, f"{self.diferencias[erp]:+d}")
+
+        def guardar(event=None):
+            if not entry.winfo_exists():
+                return
+            texto = entry.get().strip()
+            try:
+                valor = int(texto) if texto else 0
+            except ValueError:
+                entry.configure(border_color=PALETA["peligro"])
+                return
+            if valor:
+                self.diferencias[erp] = valor
+            else:
+                self.diferencias.pop(erp, None)
+            entry.destroy()
+            self._pintar_libro(libro)
+            self._actualizar_contador()
+            self.programar_vista_previa()
+
+        def cancelar(event=None):
+            entry.destroy()
+
+        entry.bind("<Return>", guardar)
+        entry.bind("<KP_Enter>", guardar)
+        entry.bind("<FocusOut>", guardar)
+        entry.bind("<Escape>", cancelar)
+        entry.focus()
+
+    def elegir_turno(self, turno):
+        self.turno = turno
+        for boton, valor in ((self.btn_am, "AM"), (self.btn_pm, "PM")):
+            activo = valor == turno
+            boton.configure(fg_color=PALETA["acento"] if activo else "transparent",
+                            hover_color=PALETA["acento_hover"] if activo else PALETA["hover_suave"],
+                            text_color=PALETA["texto_acento"] if activo else PALETA["texto_suave"],
+                            border_width=0 if activo else 1)
+        self.lbl_nombre.configure(text=nombre_reporte_existencia(turno))
+
+    def programar_vista_previa(self, demora=400):
+        if not self._panel_visible:
+            return
+        if self._previa_pendiente:
+            self.after_cancel(self._previa_pendiente)
+        self._previa_pendiente = self.after(demora, self._pedir_vista_previa)
+
+    def _pedir_vista_previa(self):
+        self._previa_pendiente = None
+        if not self.ruta_cargada:
+            self.previa.mostrar_mensaje(self.MENSAJE_SIN_PDF)
+            return
+        ruta, diferencias = self.ruta_cargada, dict(self.diferencias)
+        perfil = self.app.perfil_actual()
+        comentario = self.txt_comentarios.get("1.0", "end").strip()
+        self.app.renderizador.solicitar(
+            "existencia",
+            lambda: renderizar_pdf(construir_existencia(ruta, diferencias, perfil, comentario), ESCALA_PREVIA),
+            self._recibir_vista_previa)
+
+    def _recibir_vista_previa(self, resultado, error):
+        if error:
+            self.previa.mostrar_mensaje(f"No se pudo generar la vista previa:\n{error}", aviso=True)
+        else:
+            self.previa.mostrar_paginas(*resultado)
+
+    def generar(self):
+        if not self.ruta_cargada:
+            self.app.avisar("Seleccione un PDF")
+            return
+        if self.entry_pdf.get().strip() != self.ruta_cargada:
+            self.app.avisar("La ruta cambió: presiona Enter o Recargar para cargar los libros del nuevo PDF.")
+            return
+        perfil = self.app.perfil_actual()
+        if perfil not in PERFILES:
+            self.app.avisar("Seleccione un perfil valido")
+            return
+        destino = self.app.pedir_destino(nombre_reporte_existencia(self.turno), "Guardar reporte como")
+        if not destino:
+            return
+        comentario = self.txt_comentarios.get("1.0", "end").strip()
+        try:
+            datos = construir_existencia(self.ruta_cargada, self.diferencias, perfil, comentario)
+            with open(destino, "wb") as f:
+                f.write(datos)
+        except Exception as e:
+            self.app.mostrar_error("No se pudo generar el PDF", e)
+            return
+        self.app.mostrar_guardado(self.lbl_estado, self.btn_abrir, destino)
+
+
+class VistaCaja(ctk.CTkFrame):
+    MENSAJE_SIN_PDF = "Selecciona un Reporte de Caja para ver la vista previa y resaltar."
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        self.ruta_cargada = ""
+        self._previa_pendiente = None
+        self._muestras = {}
+
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=1)
+        self.controles = ctk.CTkScrollableFrame(self, width=360, corner_radius=0, fg_color="transparent")
+        self.controles.grid(row=0, column=0, sticky="nsew")
+        self.controles.grid_columnconfigure(0, weight=1)
+        self.previa = VistaPreviaPDF(self, mensaje=self.MENSAJE_SIN_PDF, resaltable=True,
+                                     al_cambiar_resaltados=self._actualizar_resaltados)
+        self.previa.grid(row=0, column=1, sticky="nsew", padx=(4, 24), pady=(24, 24))
+
+        self._construir_controles()
+
+    def _construir_controles(self):
+        c = self.controles
+        ctk.CTkLabel(c, text="Reporte de Caja", font=fuente(22, True)).grid(
+            row=0, column=0, sticky="w", padx=(32, 8), pady=(24, 2))
+        ctk.CTkLabel(c, text="Selecciona el Reporte de Caja Detallado, resalta lo que haga falta y fírmalo.",
+                     font=fuente(12), text_color=PALETA["texto_suave"], wraplength=320, justify="left").grid(
+            row=1, column=0, sticky="w", padx=(32, 8), pady=(0, 16))
+
+        card_pdf = tarjeta(c)
+        card_pdf.grid(row=2, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        card_pdf.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(card_pdf, "ARCHIVO FUENTE").grid(row=0, column=0, columnspan=2, sticky="w",
+                                                          padx=20, pady=(16, 6))
+        self.entry_pdf = ctk.CTkEntry(card_pdf, placeholder_text="Ruta del Reporte de Caja…", height=40,
+                                      corner_radius=8)
+        self.entry_pdf.grid(row=1, column=0, sticky="ew", padx=(20, 8), pady=(0, 16))
+        self.entry_pdf.bind("<Return>", lambda e: self.cargar())
+        ctk.CTkButton(card_pdf, text="Buscar", width=90, height=40, corner_radius=8,
+                      command=self.elegir_pdf).grid(row=1, column=1, padx=(0, 20), pady=(0, 16))
+
+        card_resaltar = tarjeta(c)
+        card_resaltar.grid(row=3, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        self._construir_resaltado(card_resaltar)
+
+        card_perfil = tarjeta(c)
+        card_perfil.grid(row=4, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        card_perfil.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(card_perfil, "PERFIL").grid(row=0, column=0, sticky="w", padx=20, pady=(16, 6))
+        self.app.crear_selector_perfil(card_perfil).grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
+        ctk.CTkFrame(card_perfil, height=1, fg_color=PALETA["borde"]).grid(row=2, column=0, sticky="ew", padx=20)
+        etiqueta_seccion(card_perfil, "COMENTARIOS").grid(row=3, column=0, sticky="w", padx=20, pady=(16, 6))
+        self.txt_comentarios = ctk.CTkTextbox(card_perfil, height=80, corner_radius=8, wrap="word")
+        self.txt_comentarios.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
+        self.txt_comentarios.bind("<KeyRelease>", lambda e: self.programar_vista_previa())
+
+        ctk.CTkButton(c, text="  Firmar y guardar  →", font=fuente(15, True), height=52, corner_radius=12,
+                      command=self.generar).grid(row=5, column=0, sticky="ew", padx=(32, 8), pady=(4, 0))
+        self.lbl_estado = ctk.CTkLabel(c, text="", font=fuente(12), text_color=PALETA["acento_texto"],
+                                       wraplength=320, justify="left")
+        self.lbl_estado.grid(row=6, column=0, sticky="w", padx=(32, 8), pady=(8, 0))
+        self.btn_abrir = boton_secundario(c, text="Abrir PDF", width=100, height=32)
+        self.btn_abrir.grid(row=7, column=0, sticky="w", padx=(32, 8), pady=(6, 32))
+        self.btn_abrir.grid_remove()
+
+    def _construir_resaltado(self, card):
+        card.grid_columnconfigure(0, weight=1)
+        cabecera = ctk.CTkFrame(card, fg_color="transparent")
+        cabecera.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
+        cabecera.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(cabecera, "RESALTAR").grid(row=0, column=0, sticky="w")
+        self.lbl_resaltados = ctk.CTkLabel(cabecera, text="", font=fuente(11), text_color=PALETA["texto_suave"])
+        self.lbl_resaltados.grid(row=0, column=1, sticky="e")
+
+        muestras = ctk.CTkFrame(card, fg_color="transparent")
+        muestras.grid(row=1, column=0, sticky="w", padx=17, pady=(0, 10))
+        for _, color in COLORES_RESALTADO:
+            muestra = ctk.CTkButton(muestras, text="", width=30, height=30, corner_radius=15, fg_color=color,
+                                    hover_color=color, border_color=PALETA["texto"],
+                                    command=lambda c=color: self.elegir_color(c))
+            muestra.pack(side="left", padx=3)
+            self._muestras[color] = muestra
+
+        acciones = ctk.CTkFrame(card, fg_color="transparent")
+        acciones.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 8))
+        boton_secundario(acciones, text="Deshacer", width=92, height=30, font=fuente(11),
+                         command=self.previa.deshacer).pack(side="left", padx=(0, 8))
+        boton_secundario(acciones, text="Quitar todos", width=104, height=30, font=fuente(11),
+                         command=self.previa.quitar_resaltados).pack(side="left")
+
+        ayuda = ctk.CTkLabel(card, text="Arrastra sobre la página para resaltar. Clic derecho sobre un resaltado "
+                                        "lo quita; Ctrl+Z deshace el último.",
+                             font=fuente(11), text_color=PALETA["texto_suave"], justify="left")
+        ayuda.grid(row=3, column=0, sticky="w", padx=20, pady=(0, 14))
+        ajustar_al_ancho(ayuda, card, margen=44)
+        self.elegir_color(self.previa.color_resaltado)
+
+    def elegir_color(self, color):
+        self.previa.color_resaltado = color
+        for valor, muestra in self._muestras.items():
+            muestra.configure(border_width=3 if valor == color else 0)
+
+    def _actualizar_resaltados(self):
+        n = len(self.previa.resaltados)
+        self.lbl_resaltados.configure(text=f"{n} resaltado{'s' if n != 1 else ''}" if n else "")
+
+    def elegir_pdf(self):
+        ruta = self.app.pedir_pdf("Seleccionar Reporte de Caja")
+        if ruta:
+            self.entry_pdf.delete(0, "end")
+            self.entry_pdf.insert(0, ruta)
+            self.cargar()
+
+    def cargar(self):
+        ruta = self.entry_pdf.get().strip()
+        if not ruta:
+            self.app.avisar("Seleccione un PDF primero")
+            return
+        self.ruta_cargada = ruta
+        self.previa.resaltados.clear()
+        self._actualizar_resaltados()
+        self.previa.mostrar_mensaje("Generando vista previa…")
+        self.programar_vista_previa(0)
+
+    def programar_vista_previa(self, demora=400):
+        if self._previa_pendiente:
+            self.after_cancel(self._previa_pendiente)
+        self._previa_pendiente = self.after(demora, self._pedir_vista_previa)
+
+    def _pedir_vista_previa(self):
+        self._previa_pendiente = None
+        if not self.ruta_cargada:
+            return
+        ruta, perfil = self.ruta_cargada, self.app.perfil_actual()
+        comentario = self.txt_comentarios.get("1.0", "end").strip()
+        # Los resaltados se componen sobre la imagen en la vista previa; acá no hace falta dibujarlos.
+        self.app.renderizador.solicitar(
+            "caja",
+            lambda: renderizar_pdf(construir_caja(ruta, perfil, comentario), ESCALA_PREVIA),
+            self._recibir_vista_previa)
+
+    def _recibir_vista_previa(self, resultado, error):
+        if error:
+            self.previa.mostrar_mensaje(f"No se pudo generar la vista previa:\n{error}", aviso=True)
+        else:
+            self.previa.mostrar_paginas(*resultado)
+
+    def generar(self):
+        if not self.ruta_cargada:
+            self.app.avisar("Seleccione un PDF")
+            return
+        if self.entry_pdf.get().strip() != self.ruta_cargada:
+            self.app.avisar("La ruta cambió: presiona Enter para cargar el nuevo PDF antes de firmarlo.")
+            return
+        perfil = self.app.perfil_actual()
+        if perfil not in PERFILES:
+            self.app.avisar("Seleccione un perfil valido")
+            return
+        iniciales = obtener_iniciales(PERFILES[perfil]["nombre"])
+        nombre_default = f"{iniciales} - {datetime.datetime.now():%Y%m%d}.pdf"
+        destino = self.app.pedir_destino(nombre_default, "Guardar reporte de caja como")
+        if not destino:
+            return
+        comentario = self.txt_comentarios.get("1.0", "end").strip()
+        try:
+            datos = construir_caja(self.ruta_cargada, perfil, comentario, self.previa.resaltados)
+            with open(destino, "wb") as f:
+                f.write(datos)
+        except Exception as e:
+            self.app.mostrar_error("No se pudo generar el PDF", e)
+            return
+        self.app.mostrar_guardado(self.lbl_estado, self.btn_abrir, destino)
+
+
+class App:
+    def __init__(self, ventana):
+        self.ventana = ventana
+        self.menus_perfil = []
+        self.vista_actual = None
+        ventana.title("Sistema Control de Stock")
+        ventana.geometry("1180x820")
+        ventana.minsize(1000, 640)
+        self._poner_icono()
+        ventana.grid_columnconfigure(1, weight=1)
+        ventana.grid_rowconfigure(0, weight=1)
+
+        self.renderizador = RenderizadorPDF(ventana)
+        self.perfil_var = ctk.StringVar(master=ventana, value=self._opcion_de(CONFIG["ultimo_perfil"]))
+        self.vistas = {"existencia": VistaExistencia(ventana, self), "caja": VistaCaja(ventana, self)}
+        self._construir_sidebar()
+        self.perfil_var.trace_add("write", self._perfil_cambiado)
+        self.mostrar_vista("existencia")
+
+        ventana.protocol("WM_DELETE_WINDOW", self.cerrar)
+        ventana.bind("<Control-z>", self._deshacer)
+        ventana.bind("<Control-Z>", self._deshacer)
+
+    def cerrar(self):
+        self.renderizador.detener()
+        self.ventana.destroy()
+
+    def _poner_icono(self):
+        ruta_ico = ruta_recurso("Icono.ico")
+        ruta_png = ruta_recurso("Icono.png")
+        try:
+            if os.path.exists(ruta_ico):
+                self.ventana.iconbitmap(ruta_ico)
+            elif os.path.exists(ruta_png):
+                self._icono = ImageTk.PhotoImage(Image.open(ruta_png).resize((64, 64)))
+                self.ventana.wm_iconphoto(True, self._icono)
         except Exception:
-            ctk.CTkLabel(splash, text="📦", font=ctk.CTkFont(size=56)).pack(pady=(36, 8))
-    else:
-        ctk.CTkLabel(splash, text="📦", font=ctk.CTkFont(size=56)).pack(pady=(36, 8))
+            pass
 
-    ctk.CTkLabel(splash, text="Stock Control",
-                 font=ctk.CTkFont(size=20, weight="bold"),
-                 text_color="white").pack(pady=(0, 4))
+    def _construir_sidebar(self):
+        sidebar = ctk.CTkFrame(self.ventana, width=220, corner_radius=0)
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(6, weight=1)
+        ctk.CTkFrame(sidebar, width=1, corner_radius=0, fg_color=PALETA["borde"]).grid(
+            row=0, column=1, rowspan=9, sticky="ns")
 
-    lbl_estado = ctk.CTkLabel(splash, text="Iniciando...",
-                               font=ctk.CTkFont(size=12),
-                               text_color="#888888")
+        ruta_png = ruta_recurso("Icono.png")
+        logo = None
+        if os.path.exists(ruta_png):
+            try:
+                img = Image.open(ruta_png).resize((52, 52))
+                logo = ctk.CTkLabel(sidebar, image=ctk.CTkImage(light_image=img, dark_image=img, size=(52, 52)),
+                                    text="")
+            except Exception:
+                logo = None
+        if logo is None:
+            logo = ctk.CTkLabel(sidebar, text="📦", font=fuente(34))
+        logo.grid(row=0, column=0, pady=(28, 4), padx=24)
+
+        ctk.CTkLabel(sidebar, text="Stock\nControl", font=fuente(18, True), justify="center").grid(
+            row=1, column=0, padx=24, pady=(0, 24))
+        ctk.CTkFrame(sidebar, height=1, fg_color=PALETA["borde"]).grid(row=2, column=0, sticky="ew", padx=16,
+                                                                       pady=(0, 10))
+
+        self.botones_nav = {}
+        entradas = [
+            ("existencia", "📄", "Existencia Textos", lambda: self.mostrar_vista("existencia")),
+            ("caja",       "💵", "Reporte Caja",      lambda: self.mostrar_vista("caja")),
+            ("perfiles",   "⚙️", "Perfiles",          self.abrir_perfiles),
+        ]
+        for fila, (clave, icono, texto, comando) in enumerate(entradas, start=3):
+            boton = ctk.CTkButton(sidebar, text=f"  {icono}  {texto}", anchor="w", fg_color="transparent",
+                                  text_color=PALETA["texto"], hover_color=PALETA["hover_suave"],
+                                  corner_radius=8, height=40, font=fuente(13), command=comando)
+            boton.grid(row=fila, column=0, padx=12, pady=2, sticky="ew")
+            self.botones_nav[clave] = boton
+
+        self.tema_var = ctk.BooleanVar(master=self.ventana, value=CONFIG["tema"] == "dark")
+        ctk.CTkSwitch(sidebar, text="Tema oscuro", variable=self.tema_var, font=fuente(12),
+                      command=self._cambiar_tema).grid(row=7, column=0, sticky="w", padx=24, pady=(8, 6))
+        ctk.CTkLabel(sidebar, text=f"v{VERSION}", font=fuente(11), text_color=PALETA["texto_suave"]).grid(
+            row=8, column=0, pady=(4, 16))
+
+    def mostrar_vista(self, clave):
+        for nombre, vista in self.vistas.items():
+            if nombre == clave:
+                vista.grid(row=0, column=1, sticky="nsew")
+            else:
+                vista.grid_remove()
+        for nombre, boton in self.botones_nav.items():
+            activo = nombre == clave
+            boton.configure(fg_color=PALETA["acento_suave"] if activo else "transparent",
+                            hover_color=PALETA["acento_suave"] if activo else PALETA["hover_suave"],
+                            text_color=PALETA["acento_texto"] if activo else PALETA["texto"])
+        self.vista_actual = clave
+
+    def _cambiar_tema(self):
+        modo = "dark" if self.tema_var.get() else "light"
+        ctk.set_appearance_mode(modo)
+        guardar_config(tema=modo)
+
+    def _deshacer(self, event):
+        if self.vista_actual == "caja" and not isinstance(self.ventana.focus_get(), tk.Text):
+            self.vistas["caja"].previa.deshacer()
+
+    def opciones_perfiles(self):
+        return [self._opcion_de(codigo) for codigo in PERFILES]
+
+    def _opcion_de(self, codigo):
+        if codigo not in PERFILES:
+            codigo = next(iter(PERFILES), "")
+        return f"{codigo} — {PERFILES[codigo]['nombre']}" if codigo else ""
+
+    def perfil_actual(self):
+        return self.perfil_var.get().split(" — ")[0].strip()
+
+    def crear_selector_perfil(self, master):
+        menu = ctk.CTkOptionMenu(master, variable=self.perfil_var, values=self.opciones_perfiles(),
+                                 height=40, corner_radius=8, dynamic_resizing=False)
+        self.menus_perfil.append(menu)
+        return menu
+
+    def refrescar_perfiles(self):
+        for menu in self.menus_perfil:
+            menu.configure(values=self.opciones_perfiles())
+        self.perfil_var.set(self._opcion_de(self.perfil_actual()))
+
+    def _perfil_cambiado(self, *_):
+        guardar_config(ultimo_perfil=self.perfil_actual())
+        for vista in self.vistas.values():
+            vista.programar_vista_previa()
+
+    def pedir_pdf(self, titulo):
+        ruta = filedialog.askopenfilename(parent=self.ventana, title=titulo, filetypes=[("PDF files", "*.pdf")],
+                                          initialdir=carpeta_inicial("carpeta_origen"))
+        if ruta:
+            guardar_config(carpeta_origen=os.path.dirname(ruta))
+        return ruta
+
+    def pedir_destino(self, nombre, titulo):
+        ruta = filedialog.asksaveasfilename(parent=self.ventana, title=titulo, defaultextension=".pdf",
+                                            filetypes=[("PDF files", "*.pdf")], initialfile=nombre,
+                                            initialdir=carpeta_inicial("carpeta_destino"))
+        if ruta:
+            guardar_config(carpeta_destino=os.path.dirname(ruta))
+        return ruta
+
+    def avisar(self, mensaje):
+        messagebox.showerror("Error", mensaje, parent=self.ventana)
+
+    def mostrar_error(self, titulo, error):
+        messagebox.showerror(titulo, str(error) or type(error).__name__, parent=self.ventana)
+
+    def mostrar_guardado(self, etiqueta, boton_abrir, ruta):
+        etiqueta.configure(text=f"✔  PDF guardado: {os.path.basename(ruta)}", text_color=PALETA["acento_texto"])
+
+        def abrir():
+            try:
+                abrir_archivo(ruta)
+            except Exception as e:
+                self.mostrar_error("No se pudo abrir el PDF", e)
+
+        boton_abrir.configure(command=abrir)
+        boton_abrir.grid()
+
+    def abrir_perfiles(self):
+        """Ventana para agregar, editar o eliminar perfiles (código, nombre, firma)."""
+        win = ctk.CTkToplevel(self.ventana)
+        win.title("Perfiles")
+        win.geometry("900x550")
+        win.transient(self.ventana)
+
+        def tomar_foco():
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass  # la ventana todavía no es visible
+
+        win.after(100, tomar_foco)
+        ruta_ico = ruta_recurso("Icono.ico")
+        if os.path.exists(ruta_ico):
+            win.after(250, lambda: win.iconbitmap(ruta_ico))
+
+        ctk.CTkLabel(win, text="Perfiles", font=fuente(16, True)).pack(pady=(20, 4), padx=20, anchor="w")
+        ctk.CTkLabel(win, text="Agrega o edita un asesor. El código es el mismo que se usa como Usuario en Campus.",
+                     font=fuente(11), text_color=PALETA["texto_suave"], wraplength=600, justify="left").pack(
+            padx=20, anchor="w")
+
+        frame_form = tarjeta(win)
+        frame_form.pack(fill="x", padx=20, pady=16)
+        frame_form.grid_columnconfigure(0, weight=1)
+
+        entry_codigo = ctk.CTkEntry(frame_form, placeholder_text="Código (ej: 600438)", height=36)
+        entry_codigo.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 8))
+        entry_nombre = ctk.CTkEntry(frame_form, placeholder_text="Nombre completo", height=36)
+        entry_nombre.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
+
+        lbl_firma_sel = ctk.CTkLabel(frame_form, text="Sin imagen seleccionada", font=fuente(11),
+                                     text_color=PALETA["texto_suave"])
+        ruta_firma_elegida = {"valor": None}
+
+        def elegir_firma():
+            ruta = filedialog.askopenfilename(parent=win, title="Seleccionar imagen de firma",
+                                              filetypes=[("Imágenes", "*.png *.jpg *.jpeg")])
+            if ruta:
+                ruta_firma_elegida["valor"] = ruta
+                lbl_firma_sel.configure(text=os.path.basename(ruta))
+
+        boton_secundario(frame_form, text="Elegir imagen de firma…", height=36, command=elegir_firma).grid(
+            row=2, column=0, sticky="ew", padx=16, pady=(0, 4))
+        lbl_firma_sel.grid(row=3, column=0, sticky="w", padx=16, pady=(0, 16))
+
+        def limpiar_formulario():
+            entry_codigo.delete(0, "end")
+            entry_nombre.delete(0, "end")
+            ruta_firma_elegida["valor"] = None
+            lbl_firma_sel.configure(text="Sin imagen seleccionada")
+
+        def guardar():
+            codigo = entry_codigo.get().strip()
+            nombre = entry_nombre.get().strip()
+            firma  = ruta_firma_elegida["valor"]
+            if not codigo or not nombre:
+                messagebox.showerror("Error", "Ingrese código y nombre", parent=win)
+                return
+            if not firma and codigo not in PERFILES:
+                messagebox.showerror("Error", "Seleccione una imagen de firma", parent=win)
+                return
+            if firma:
+                agregar_perfil(codigo, nombre, firma)
+            else:
+                renombrar_perfil(codigo, nombre)
+            refrescar_lista()
+            self.refrescar_perfiles()
+            limpiar_formulario()
+
+        ctk.CTkButton(frame_form, text="Guardar perfil", height=38, command=guardar).grid(
+            row=4, column=0, sticky="ew", padx=16, pady=(0, 16))
+
+        etiqueta_seccion(win, "PERFILES EXISTENTES").pack(padx=20, anchor="w")
+        frame_lista = ctk.CTkScrollableFrame(win, height=140)
+        frame_lista.pack(fill="both", expand=True, padx=20, pady=(4, 20))
+
+        def editar(codigo):
+            limpiar_formulario()
+            entry_codigo.insert(0, codigo)
+            entry_nombre.insert(0, PERFILES[codigo]["nombre"])
+            lbl_firma_sel.configure(text="Se mantiene la firma actual (elige otra imagen para cambiarla)")
+
+        def refrescar_lista():
+            for w in frame_lista.winfo_children():
+                w.destroy()
+            for codigo, datos in PERFILES.items():
+                fila = ctk.CTkFrame(frame_lista, fg_color="transparent")
+                fila.pack(fill="x", pady=2)
+                ctk.CTkLabel(fila, text=f"{codigo} — {datos['nombre']}", font=fuente(12)).pack(side="left")
+
+                def hacer_eliminar(cod=codigo):
+                    if messagebox.askyesno("Confirmar", f"¿Eliminar el perfil {cod}?", parent=win):
+                        eliminar_perfil(cod)
+                        refrescar_lista()
+                        self.refrescar_perfiles()
+
+                ctk.CTkButton(fila, text="Eliminar", width=70, height=24, fg_color=PALETA["peligro"],
+                              hover_color=PALETA["peligro_hover"], command=hacer_eliminar).pack(side="right")
+                boton_secundario(fila, text="Editar", width=60, height=24,
+                                 command=lambda cod=codigo: editar(cod)).pack(side="right", padx=6)
+
+        refrescar_lista()
+
+
+def maximizar(ventana):
+    try:
+        ventana.state("zoomed")
+    except tk.TclError:  # X11 no acepta "zoomed" como estado
+        ventana.deiconify()
+        ventana.attributes("-zoomed", True)
+
+
+def crear_splash_ctk(raiz):
+    splash = ctk.CTkToplevel(raiz, fg_color=SPLASH_FONDO)
+    splash.overrideredirect(True)
+    splash.resizable(False, False)
+    ancho, alto = 340, 280
+    x = (splash.winfo_screenwidth() - ancho) // 2
+    y = (splash.winfo_screenheight() - alto) // 2
+    splash.geometry(f"{ancho}x{alto}+{x}+{y}")
+
+    icono = None
+    ruta_png = ruta_recurso("Icono.png")
+    if os.path.exists(ruta_png):
+        try:
+            img = Image.open(ruta_png).resize((90, 90))
+            icono = ctk.CTkLabel(splash, image=ctk.CTkImage(light_image=img, dark_image=img, size=(90, 90)), text="")
+        except Exception:
+            icono = None
+    if icono is None:
+        icono = ctk.CTkLabel(splash, text="📦", font=fuente(56))
+    icono.pack(pady=(36, 8))
+
+    ctk.CTkLabel(splash, text="Stock Control", font=fuente(20, True), text_color="white").pack(pady=(0, 4))
+    lbl_estado = ctk.CTkLabel(splash, text="Iniciando…", font=fuente(12), text_color=SPLASH_TEXTO)
     lbl_estado.pack()
-
-    barra = ctk.CTkProgressBar(splash, width=240, mode="indeterminate")
+    barra = ctk.CTkProgressBar(splash, width=240, mode="indeterminate", fg_color=SPLASH_PISTA,
+                               progress_color=SPLASH_ACENTO)
     barra.pack(pady=20)
     barra.start()
+    return splash, lbl_estado
 
-    return splash, lbl_estado, barra
 
-# ── VENTANA PRINCIPAL ─────────────────────────────────────────────────────────
+class PantallaCarga:
+    """En el .exe usa el splash nativo de PyInstaller, visible desde el doble clic; si no, una ventana CTk."""
 
-def construir_ventana_principal():
-    global entry_pdf, frame_libros, lbl_count
-    global turno_var, btn_am, btn_pm, lbl_nombre_preview
-    global combo_perfiles, entry_comentarios
-    global lbl_status
-    global entry_pdf_caja, combo_perfiles_caja, entry_comentarios_caja, lbl_status_caja
-    global frame_vista_reporte, frame_vista_caja
+    def __init__(self, raiz):
+        try:
+            import pyi_splash
+            self._nativo = pyi_splash if pyi_splash.is_alive() else None
+        except Exception:
+            self._nativo = None
+        self._ventana = self._lbl = None
+        if self._nativo is None:
+            self._ventana, self._lbl = crear_splash_ctk(raiz)
 
+    def texto(self, mensaje):
+        try:
+            if self._nativo:
+                self._nativo.update_text(mensaje)
+            elif self._ventana:
+                self._lbl.configure(text=mensaje)
+                self._ventana.update_idletasks()
+        except Exception:
+            pass
+
+    def cerrar(self):
+        try:
+            if self._nativo:
+                self._nativo.close()
+            elif self._ventana:
+                self._ventana.destroy()
+        except Exception:
+            pass
+        self._nativo = self._ventana = None
+
+
+def main():
+    # Una sola raíz Tk: al cerrarla termina el mainloop y el proceso sale.
     ventana = ctk.CTk()
-    ventana.title("Sistema Control de Stock")
-    ventana.geometry("1100x860")
-    ventana.minsize(800, 600)
-    ventana.after(10, lambda: ventana.state("zoomed"))
-
-    # Ícono de ventana y barra de tareas
-    ruta_ico = ruta_recurso("Icono.ico")
-    ruta_png = ruta_recurso("Icono.png")
-    if os.path.exists(ruta_ico):
-        try:
-            ventana.iconbitmap(ruta_ico)
-        except Exception:
-            pass
-    if os.path.exists(ruta_png):
-        try:
-            from PIL import Image as PilImage
-            img = PilImage.open(ruta_png)
-            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(32, 32))
-            ventana.wm_iconphoto(True, ctk_img._light_image)
-        except Exception:
-            pass
-
-    ventana.grid_columnconfigure(1, weight=1)
-    ventana.grid_rowconfigure(0, weight=1)
-
-    # ── Panel principal scrollable ─────────────────────────────────────────────
-    main = ctk.CTkScrollableFrame(ventana, corner_radius=0, fg_color="transparent")
-    main.grid(row=0, column=1, sticky="nsew")
-    main.grid_columnconfigure(0, weight=1)
-
-    # ── Vista: Reporte (Existencia de Textos) ───────────────────────────────
-    frame_vista_reporte = ctk.CTkFrame(main, fg_color="transparent")
-    frame_vista_reporte.grid(row=0, column=0, sticky="nsew")
-    frame_vista_reporte.grid_columnconfigure(0, weight=1)
-
-    ctk.CTkLabel(frame_vista_reporte, text="Generar reporte PDF",
-                 font=ctk.CTkFont(size=22, weight="bold")).grid(
-        row=0, column=0, sticky="w", padx=32, pady=(32, 2))
-    ctk.CTkLabel(frame_vista_reporte,
-        text="Selecciona el archivo fuente, marca las diferencias por libro y genera el PDF firmado.",
-        font=ctk.CTkFont(size=12), text_color=("gray45", "gray60"),
-    ).grid(row=1, column=0, sticky="w", padx=32, pady=(0, 20))
-
-    # ── Card: PDF ─────────────────────────────────────────────────────────────
-    card_pdf = ctk.CTkFrame(frame_vista_reporte, corner_radius=12)
-    card_pdf.grid(row=2, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_pdf.grid_columnconfigure(1, weight=1)
-    ctk.CTkLabel(card_pdf, text="ARCHIVO FUENTE",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=0, column=0, columnspan=3, sticky="w", padx=20, pady=(16, 6))
-    entry_pdf = ctk.CTkEntry(card_pdf, placeholder_text="Ruta del archivo PDF…",
-                              height=40, corner_radius=8)
-    entry_pdf.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(20, 8), pady=(0, 16))
-    ctk.CTkButton(card_pdf, text="Buscar", width=110, height=40, corner_radius=8,
-                  command=seleccionar_pdf).grid(row=1, column=2, padx=(0, 20), pady=(0, 16))
-
-    # ── Card: Libros ──────────────────────────────────────────────────────────
-    card_libros = ctk.CTkFrame(frame_vista_reporte, corner_radius=12)
-    card_libros.grid(row=3, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_libros.grid_columnconfigure(0, weight=1)
-    header_libros = ctk.CTkFrame(card_libros, fg_color="transparent")
-    header_libros.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
-    header_libros.grid_columnconfigure(0, weight=1)
-    ctk.CTkLabel(header_libros, text="LIBROS",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(row=0, column=0, sticky="w")
-    lbl_count = ctk.CTkLabel(header_libros, text="Sin cargar",
-                              font=ctk.CTkFont(size=11), text_color=("gray50", "gray50"))
-    lbl_count.grid(row=0, column=1, padx=12)
-    ctk.CTkLabel(header_libros,
-        text="Clic en un libro para ingresar diferencia  ( negativo = faltante · positivo = sobrante )",
-        font=ctk.CTkFont(size=10), text_color=("gray50", "gray50"),
-    ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
-    ctk.CTkButton(header_libros, text="Cargar libros", width=120, height=32, corner_radius=8,
-                  fg_color="transparent", border_width=1,
-                  command=cargar_libros).grid(row=0, column=2)
-    frame_libros = ctk.CTkFrame(card_libros, fg_color="transparent")
-    frame_libros.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
-
-    # ── Card: Turno AM / PM ───────────────────────────────────────────────────
-    card_turno = ctk.CTkFrame(frame_vista_reporte, corner_radius=12)
-    card_turno.grid(row=4, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_turno.grid_columnconfigure(0, weight=1)
-    ctk.CTkLabel(card_turno, text="TURNO",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=0, column=0, sticky="w", padx=20, pady=(16, 10))
-    turno_var = ctk.StringVar(value="AM")
-    frame_turno_btns = ctk.CTkFrame(card_turno, fg_color="transparent")
-    frame_turno_btns.grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
-    btn_am = ctk.CTkButton(
-        frame_turno_btns, text="AM", width=110, height=44, corner_radius=8,
-        fg_color="#1a5e2a", text_color="white", font=ctk.CTkFont(size=15, weight="bold"),
-        command=lambda: [turno_var.set("AM"), actualizar_turno_botones()],
-    )
-    btn_am.pack(side="left", padx=(0, 8))
-    btn_pm = ctk.CTkButton(
-        frame_turno_btns, text="PM", width=110, height=44, corner_radius=8,
-        fg_color="transparent", border_width=1, text_color=("gray40", "gray60"),
-        font=ctk.CTkFont(size=15, weight="bold"),
-        command=lambda: [turno_var.set("PM"), actualizar_turno_botones()],
-    )
-    btn_pm.pack(side="left")
-    lbl_nombre_preview = ctk.CTkLabel(
-        card_turno,
-        text=f"Inventory Report {datetime.datetime.now().strftime('%Y%m%d')} - AM.pdf",
-        font=ctk.CTkFont(size=11), text_color=("gray50", "gray50"),
-    )
-    lbl_nombre_preview.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 16))
-
-    # ── Card: Perfil + Comentarios ────────────────────────────────────────────
-    card_opciones = ctk.CTkFrame(frame_vista_reporte, corner_radius=12)
-    card_opciones.grid(row=5, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_opciones.grid_columnconfigure(0, weight=1)
-    ctk.CTkLabel(card_opciones, text="PERFIL",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=0, column=0, sticky="w", padx=20, pady=(16, 6))
-    combo_perfiles = ctk.CTkOptionMenu(
-        card_opciones, values=list(PERFILES.keys()),
-        height=40, corner_radius=8, dynamic_resizing=False)
-    combo_perfiles.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
-    ctk.CTkFrame(card_opciones, height=1, fg_color=("gray80", "gray30")).grid(
-        row=2, column=0, sticky="ew", padx=20)
-    ctk.CTkLabel(card_opciones, text="COMENTARIOS",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=3, column=0, sticky="w", padx=20, pady=(16, 6))
-
-    entry_comentarios = ctk.CTkTextbox(
-        card_opciones, height=90, corner_radius=8,
-        wrap="word",
-    )
-    entry_comentarios.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
-
-    lbl_status = ctk.CTkLabel(
-        frame_vista_reporte, text="",
-        font=ctk.CTkFont(size=12),
-        text_color="#86efac",
-    )
-    lbl_status.grid(row=6, column=0, sticky="e", padx=32, pady=(4, 0))
-
-    # ── Botón generar ─────────────────────────────────────────────────────────
-    ctk.CTkButton(
-        frame_vista_reporte, text="  Generar PDF  →",
-        font=ctk.CTkFont(size=15, weight="bold"),
-        height=52, corner_radius=12, command=generar_pdf,
-    ).grid(row=7, column=0, sticky="e", padx=32, pady=(4, 40))
-
-    # ── Vista: Caja (Reporte de Caja Detallado) ─────────────────────────────
-    frame_vista_caja = ctk.CTkFrame(main, fg_color="transparent")
-    frame_vista_caja.grid_columnconfigure(0, weight=1)
-    # No se hace .grid() todavía: arranca oculta, se muestra desde el sidebar.
-
-    ctk.CTkLabel(frame_vista_caja, text="Firmar Reporte de Caja",
-                 font=ctk.CTkFont(size=22, weight="bold")).grid(
-        row=0, column=0, sticky="w", padx=32, pady=(32, 2))
-    ctk.CTkLabel(frame_vista_caja,
-        text="Selecciona el Reporte de Caja Detallado y el perfil para firmarlo.",
-        font=ctk.CTkFont(size=12), text_color=("gray45", "gray60"),
-    ).grid(row=1, column=0, sticky="w", padx=32, pady=(0, 20))
-
-    card_caja = ctk.CTkFrame(frame_vista_caja, corner_radius=12)
-    card_caja.grid(row=2, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_caja.grid_columnconfigure(1, weight=1)
-    ctk.CTkLabel(card_caja, text="ARCHIVO FUENTE",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=0, column=0, columnspan=3, sticky="w", padx=20, pady=(16, 6))
-    entry_pdf_caja = ctk.CTkEntry(card_caja, placeholder_text="Ruta del Reporte de Caja…",
-                                   height=40, corner_radius=8)
-    entry_pdf_caja.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(20, 8), pady=(0, 16))
-    ctk.CTkButton(card_caja, text="Buscar", width=110, height=40, corner_radius=8,
-                  command=lambda: seleccionar_pdf_generico(entry_pdf_caja)).grid(
-        row=1, column=2, padx=(0, 20), pady=(0, 16))
-
-    card_perfil_caja = ctk.CTkFrame(frame_vista_caja, corner_radius=12)
-    card_perfil_caja.grid(row=3, column=0, sticky="ew", padx=32, pady=(0, 14))
-    card_perfil_caja.grid_columnconfigure(0, weight=1)
-    ctk.CTkLabel(card_perfil_caja, text="PERFIL",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=0, column=0, sticky="w", padx=20, pady=(16, 6))
-    combo_perfiles_caja = ctk.CTkOptionMenu(
-        card_perfil_caja, values=list(PERFILES.keys()),
-        height=40, corner_radius=8, dynamic_resizing=False)
-    combo_perfiles_caja.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
-    ctk.CTkFrame(card_perfil_caja, height=1, fg_color=("gray80", "gray30")).grid(
-        row=2, column=0, sticky="ew", padx=20)
-    ctk.CTkLabel(card_perfil_caja, text="COMENTARIOS",
-                 font=ctk.CTkFont(size=10, weight="bold"),
-                 text_color=("gray50", "gray50")).grid(
-        row=3, column=0, sticky="w", padx=20, pady=(16, 6))
-    entry_comentarios_caja = ctk.CTkTextbox(
-        card_perfil_caja, height=90, corner_radius=8,
-        wrap="word",
-    )
-    entry_comentarios_caja.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
-
-    lbl_status_caja = ctk.CTkLabel(
-        frame_vista_caja, text="",
-        font=ctk.CTkFont(size=12),
-        text_color="#86efac",
-    )
-    lbl_status_caja.grid(row=4, column=0, sticky="e", padx=32, pady=(4, 0))
-
-    ctk.CTkButton(
-        frame_vista_caja, text="  Firmar y guardar  →",
-        font=ctk.CTkFont(size=15, weight="bold"),
-        height=52, corner_radius=12, command=generar_pdf_caja,
-    ).grid(row=5, column=0, sticky="e", padx=32, pady=(4, 40))
-
-    # ── Sidebar ───────────────────────────────────────────────────────────────
-    sidebar = ctk.CTkFrame(ventana, width=200, corner_radius=0)
-    sidebar.grid(row=0, column=0, sticky="nsew")
-    sidebar.grid_propagate(False)
-    sidebar.grid_rowconfigure(5, weight=1)
-
-    # Logo en sidebar
-    if os.path.exists(ruta_png):
-        try:
-            from PIL import Image as PilImage
-            img_side = PilImage.open(ruta_png).resize((52, 52))
-            ctk_side = ctk.CTkImage(light_image=img_side, dark_image=img_side, size=(52, 52))
-            ctk.CTkLabel(sidebar, image=ctk_side, text="").grid(row=0, column=0, pady=(28, 4), padx=24)
-        except Exception:
-            ctk.CTkLabel(sidebar, text="📦", font=ctk.CTkFont(size=34)).grid(row=0, column=0, pady=(32, 2), padx=24)
-    else:
-        ctk.CTkLabel(sidebar, text="📦", font=ctk.CTkFont(size=34)).grid(row=0, column=0, pady=(32, 2), padx=24)
-
-    ctk.CTkLabel(sidebar, text="Stock\nControl",
-                 font=ctk.CTkFont(size=18, weight="bold"), justify="center").grid(
-        row=1, column=0, padx=24, pady=(0, 28))
-    ctk.CTkFrame(sidebar, height=1, fg_color=("gray75", "gray30")).grid(
-        row=2, column=0, sticky="ew", padx=16)
-
-    comandos_sidebar = {
-        "Reporte": lambda: mostrar_vista("Reporte"),
-        "Caja":    lambda: mostrar_vista("Caja"),
-        "Config":  abrir_config_perfiles,
-    }
-    for idx, (icon, label) in enumerate([("📄", "Reporte"), ("💵", "Caja"), ("⚙️", "Config")]):
-        ctk.CTkButton(
-            sidebar, text=f"  {icon}  {label}", anchor="w",
-            fg_color="transparent", text_color=("gray20", "gray80"),
-            hover_color=("gray88", "gray25"), corner_radius=8, height=40,
-            command=comandos_sidebar.get(label),
-        ).grid(row=3 + idx, column=0, padx=10, pady=2, sticky="ew")
-
-    ctk.CTkLabel(sidebar, text="v1.0", font=ctk.CTkFont(size=11),
-                 text_color=("gray50", "gray50")).grid(row=6, column=0, pady=16)
-
-    return ventana
-
-# ── MAIN ──────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    # 1. Arrancar CTk y mostrar splash antes de cargar nada pesado
-    ctk.CTk().withdraw()   # instancia root oculta necesaria para CTkToplevel
-    splash, lbl_estado, barra = mostrar_splash()
-
-    # 2. Cargar librerías pesadas en segundo plano
+    ventana.withdraw()
+    carga = PantallaCarga(ventana)
     hilo = threading.Thread(target=_cargar_librerias, daemon=True)
     hilo.start()
 
-    def esperar_carga():
+    def fallar(error):
+        carga.cerrar()
+        messagebox.showerror("Stock Control", f"No se pudo iniciar el programa:\n{error}", parent=ventana)
+        ventana.destroy()
+
+    def construir():
+        carga.texto("Cargando interfaz…")
+        try:
+            App(ventana)
+        except Exception as e:
+            fallar(e)
+            return
+        esperar_librerias()
+
+    def esperar_librerias():
         if hilo.is_alive():
-            lbl_estado.configure(text="Cargando librerias PDF...")
-            splash.after(150, esperar_carga)
-        else:
-            lbl_estado.configure(text="Listo!")
-            barra.stop()
-            splash.after(400, lambda: _abrir_app(splash))
+            carga.texto("Cargando librerías PDF…")
+            ventana.after(100, esperar_librerias)
+            return
+        if error_carga is not None:
+            fallar(error_carga)
+            return
+        carga.cerrar()
+        maximizar(ventana)
 
-    def _abrir_app(splash):
-        splash.destroy()
-        ventana = construir_ventana_principal()
-        ventana.mainloop()
+    # La espera deja que el splash termine de dibujarse antes de construir la interfaz.
+    ventana.after(150, construir)
+    ventana.mainloop()
 
-    splash.after(100, esperar_carga)
-    splash.mainloop()
+
+if __name__ == "__main__":
+    main()

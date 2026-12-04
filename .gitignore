@@ -21,6 +21,10 @@ env/
 # Logs
 *.log
 
+# Salida de PyInstaller
+build/
+dist/
+
 *.ico
 *.png
 *.pdf
