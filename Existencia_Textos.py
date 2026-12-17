@@ -7,18 +7,22 @@ import datetime
 import subprocess
 import threading
 import queue
+import random
+import re
+import tempfile
+import types
+import ctypes
 import io
 import os
 import sys
 import json
 import shutil
 
-VERSION = "4.2.1"
+VERSION = "4.3.0"
 
 # Las librerías PDF tardan en importarse: se cargan en un hilo mientras se ve la pantalla de carga.
 pdfplumber  = None
 canvas_mod  = None
-letter_size = None
 PdfReader   = None
 PdfWriter   = None
 ImageReader = None
@@ -28,11 +32,10 @@ error_carga = None
 
 
 def _cargar_librerias():
-    global pdfplumber, canvas_mod, letter_size, PdfReader, PdfWriter, ImageReader, colors_mod, pdfium, error_carga
+    global pdfplumber, canvas_mod, PdfReader, PdfWriter, ImageReader, colors_mod, pdfium, error_carga
     try:
         import pdfplumber as _pp
         from reportlab.pdfgen import canvas as _c
-        from reportlab.lib.pagesizes import letter as _l
         from reportlab.lib.utils import ImageReader as _IR
         from reportlab.lib import colors as _col
         from PyPDF2 import PdfReader as _PR, PdfWriter as _PW
@@ -40,7 +43,7 @@ def _cargar_librerias():
     except Exception as e:
         error_carga = e
         return
-    pdfplumber, canvas_mod, letter_size = _pp, _c, _l
+    pdfplumber, canvas_mod = _pp, _c
     ImageReader, colors_mod = _IR, _col
     PdfReader, PdfWriter = _PR, _PW
     pdfium = _pdfium
@@ -138,12 +141,24 @@ def eliminar_perfil(codigo):
 
 PERFILES = cargar_perfiles()
 
+# "" deja la hora original del PDF.
+SEDES = {"": "Sin cambio", "centro": "Centro", "modulo": "Módulo"}
+
+# Minutos desde medianoche, extremos incluidos: AM es la apertura y PM el cierre.
+RANGOS_HORA = {
+    ("centro", "AM"): (7 * 60 + 45, 8 * 60),
+    ("modulo", "AM"): (9 * 60 + 45, 10 * 60),
+    ("centro", "PM"): (20 * 60, 20 * 60 + 15),
+    ("modulo", "PM"): (21 * 60 + 45, 22 * 60),
+}
+
 CONFIG_DEFAULT = {
     "tema": "dark",
     "ultimo_perfil": "",
     "carpeta_origen": "",
     "carpeta_destino": "",
     "vista_previa_abierta": False,
+    "sede_hora": "",
 }
 
 
@@ -160,6 +175,8 @@ def cargar_config():
         pass
     if config["tema"] not in ("light", "dark"):
         config["tema"] = "dark"
+    if config["sede_hora"] not in SEDES:
+        config["sede_hora"] = ""
     return config
 
 
@@ -282,11 +299,99 @@ def _analizar_con_cache(funcion, ruta_pdf):
     return _cache_analisis[clave]
 
 
+PATRON_HORA = re.compile(r"^(\d{1,2}):(\d{2})(:\d{2})?(\s*)([AaPp]\.?\s?[Mm]\.?)?$")
+
+
+def elegir_hora(sede, turno, anterior=None):
+    """Hora al azar dentro del rango de la sede; distinta de la anterior para que "Otra hora" siempre cambie."""
+    inicio, fin = RANGOS_HORA[(sede, turno)]
+    minutos = [m for m in range(inicio, fin + 1)
+               if anterior is None or m != anterior.hour * 60 + anterior.minute]
+    m = random.choice(minutos)
+    return datetime.time(m // 60, m % 60, random.randint(0, 59))
+
+
+def formatear_hora(hora, muestra="10:13 AM"):
+    """Escribe la hora con el formato de la original: cero inicial, segundos y estilo de AM/PM."""
+    partes = PATRON_HORA.match(muestra) or PATRON_HORA.match("10:13 AM")
+    hh, _, segundos, espacio, meridiano = partes.groups()
+    h = hora.hour
+    if meridiano:
+        letra = "P" if h >= 12 else "A"
+        meridiano = (letra if meridiano[0].isupper() else letra.lower()) + meridiano[1:]
+        h = h % 12 or 12
+    texto = f"{h:02d}" if len(hh) == 2 else str(h)
+    texto += f":{hora.minute:02d}"
+    if segundos:
+        texto += f":{hora.second:02d}"
+    if meridiano:
+        texto += espacio + meridiano
+    return texto
+
+
+def fuente_reportlab(nombre_pdf):
+    """Fuente estándar más parecida a la del PDF; Arial y Helvetica tienen las mismas medidas."""
+    n = nombre_pdf.split("+")[-1].lower()
+    estilo = ("bold" in n or "black" in n) + 2 * ("italic" in n or "oblique" in n)
+    if "courier" in n or "mono" in n:
+        return "Courier" + ("", "-Bold", "-Oblique", "-BoldOblique")[estilo]
+    if "times" in n:
+        return "Times" + ("-Roman", "-Bold", "-Italic", "-BoldItalic")[estilo]
+    return "Helvetica" + ("", "-Bold", "-Oblique", "-BoldOblique")[estilo]
+
+
+def _ubicar_hora(pagina):
+    """Busca la hora de la línea "Date: dd/mm/aaaa hh:mm AM" de la cabecera."""
+    palabras = pagina.extract_words(extra_attrs=["fontname", "size"])
+    etiqueta = next((p for p in palabras if p["text"].lower().rstrip(":") in ("date", "fecha")
+                     and p["top"] < pagina.height / 4), None)
+    if etiqueta is None:
+        return None
+    linea = sorted((p for p in palabras if abs(p["top"] - etiqueta["top"]) < 2 and p["x0"] > etiqueta["x0"]),
+                   key=lambda p: p["x0"])
+    inicio = next((i for i, p in enumerate(linea) if re.match(r"\d{1,2}:\d{2}", p["text"])), None)
+    if inicio is None:
+        return None
+    # "AM" y "a. m." llegan como palabras aparte: se toma el grupo más largo que siga siendo una hora.
+    partes = None
+    for n in (1, 2, 3):
+        grupo = linea[inicio:inicio + n]
+        if len(grupo) == n and PATRON_HORA.match(" ".join(p["text"] for p in grupo)):
+            partes = grupo
+    if partes is None:
+        return None
+    primera = partes[0]
+    char = next((c for c in pagina.chars
+                 if abs(c["x0"] - primera["x0"]) < 0.5 and abs(c["top"] - primera["top"]) < 1), None)
+    base = char["matrix"][5] if char and "matrix" in char else pagina.height - primera["bottom"] + primera["size"] * 0.21
+    return {
+        "texto": " ".join(p["text"] for p in partes),
+        "x0": primera["x0"], "x1": partes[-1]["x1"],
+        "top": min(p["top"] for p in partes), "bottom": max(p["bottom"] for p in partes),
+        "base": base, "fuente": fuente_reportlab(primera["fontname"]), "tamano": primera["size"],
+    }
+
+
+def dibujar_hora(can, hora, ubicacion, alto_pagina):
+    """Tapa la hora original con un rectángulo blanco y escribe la nueva en el mismo lugar y fuente."""
+    u = ubicacion
+    can.saveState()
+    can.setFillColor(colors_mod.white)
+    can.rect(u["x0"] - 0.5, alto_pagina - u["bottom"] - 0.5, u["x1"] - u["x0"] + 1, u["bottom"] - u["top"] + 1,
+             stroke=0, fill=1)
+    can.setFillColor(colors_mod.black)
+    can.setFont(u["fuente"], u["tamano"])
+    can.drawString(u["x0"], u["base"], formatear_hora(hora, u["texto"]))
+    can.restoreState()
+
+
 def _leer_existencia(ruta_pdf):
     with pdfplumber.open(ruta_pdf) as pdf:
         pagina   = pdf.pages[0]
         tabla    = pagina.extract_table()
         palabras = pagina.extract_words()
+        tamano   = (pagina.width, pagina.height)
+        hora     = _ubicar_hora(pagina)
     if not tabla:
         raise ValueError("No se encontró la tabla de libros. ¿Es un PDF de Existencia de Textos?")
 
@@ -301,7 +406,7 @@ def _leer_existencia(ruta_pdf):
 
     # La línea "Nombre y Firma" se mueve según la cantidad de libros; +16 apoya la firma sobre los guiones.
     y_firma = next(((835 - p["top"]) + 16 for p in palabras if p["text"] in ("Firma", "Nombre")), None)
-    return {"filas": filas, "y_firma": y_firma}
+    return {"filas": filas, "y_firma": y_firma, "tamano": tamano, "hora": hora}
 
 
 def analizar_existencia(ruta_pdf):
@@ -312,11 +417,14 @@ def nombre_reporte_existencia(turno):
     return f"Inventory Report {datetime.datetime.now():%Y%m%d}-{turno}.pdf"
 
 
-def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario):
-    """Devuelve el PDF de Existencia de Textos firmado, en bytes."""
+def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario, hora=None):
+    """Devuelve el PDF de Existencia de Textos firmado, en bytes. Con hora, reemplaza la de la cabecera."""
     datos  = analizar_existencia(ruta_pdf)
     packet = io.BytesIO()
-    can    = canvas_mod.Canvas(packet, pagesize=letter_size)
+    # El overlay debe medir lo mismo que la página: merge_page recorta lo que quede fuera de su tamaño.
+    can    = canvas_mod.Canvas(packet, pagesize=datos["tamano"])
+    if hora and datos["hora"]:
+        dibujar_hora(can, hora, datos["hora"], datos["tamano"][1])
     can.setFont("Helvetica", 8)
 
     x_stock_ok = 495
@@ -533,6 +641,139 @@ class RenderizadorPDF:
             self._raiz.after(60, self._entregar)
 
 
+HORZRES, VERTRES, LOGPIXELSX, LOGPIXELSY = 8, 10, 88, 90
+PD_NOSELECTION, PD_NOPAGENUMS, PD_RETURNDC = 0x4, 0x8, 0x100
+PD_USEDEVMODECOPIESANDCOLLATE, PD_HIDEPRINTTOFILE = 0x40000, 0x100000
+PDERR_NODEFAULTPRN = 0x1008
+
+_api_impresion = None
+
+
+def api_impresion():
+    """Funciones de Windows para imprimir. Los argtypes son obligatorios: sin ellos ctypes corta los handles de 64 bits."""
+    global _api_impresion
+    if _api_impresion is not None:
+        return _api_impresion
+    from ctypes import wintypes
+
+    class PRINTDLGW(ctypes.Structure):
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1  # commdlg.h empaqueta a 1 byte en 32 bits
+        _fields_ = [
+            ("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND),
+            ("hDevMode", wintypes.HGLOBAL), ("hDevNames", wintypes.HGLOBAL), ("hDC", wintypes.HDC),
+            ("Flags", wintypes.DWORD), ("nFromPage", wintypes.WORD), ("nToPage", wintypes.WORD),
+            ("nMinPage", wintypes.WORD), ("nMaxPage", wintypes.WORD), ("nCopies", wintypes.WORD),
+            ("hInstance", wintypes.HINSTANCE), ("lCustData", wintypes.LPARAM),
+            ("lpfnPrintHook", ctypes.c_void_p), ("lpfnSetupHook", ctypes.c_void_p),
+            ("lpPrintTemplateName", wintypes.LPCWSTR), ("lpSetupTemplateName", wintypes.LPCWSTR),
+            ("hPrintTemplate", wintypes.HGLOBAL), ("hSetupTemplate", wintypes.HGLOBAL),
+        ]
+
+    class DOCINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_int), ("lpszDocName", wintypes.LPCWSTR), ("lpszOutput", wintypes.LPCWSTR),
+                    ("lpszDatatype", wintypes.LPCWSTR), ("fwType", wintypes.DWORD)]
+
+    comdlg32 = ctypes.WinDLL("comdlg32")
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32")
+    firmas = [
+        (comdlg32.PrintDlgW, [ctypes.POINTER(PRINTDLGW)], wintypes.BOOL),
+        (comdlg32.CommDlgExtendedError, [], wintypes.DWORD),
+        (gdi32.StartDocW, [wintypes.HDC, ctypes.POINTER(DOCINFOW)], ctypes.c_int),
+        (gdi32.StartPage, [wintypes.HDC], ctypes.c_int),
+        (gdi32.EndPage, [wintypes.HDC], ctypes.c_int),
+        (gdi32.EndDoc, [wintypes.HDC], ctypes.c_int),
+        (gdi32.AbortDoc, [wintypes.HDC], ctypes.c_int),
+        (gdi32.GetDeviceCaps, [wintypes.HDC, ctypes.c_int], ctypes.c_int),
+        (gdi32.DeleteDC, [wintypes.HDC], wintypes.BOOL),
+        (kernel32.GlobalFree, [wintypes.HGLOBAL], wintypes.HGLOBAL),
+    ]
+    for funcion, argumentos, retorno in firmas:
+        funcion.argtypes, funcion.restype = argumentos, retorno
+    _api_impresion = types.SimpleNamespace(PRINTDLGW=PRINTDLGW, DOCINFOW=DOCINFOW,
+                                           comdlg32=comdlg32, gdi32=gdi32, kernel32=kernel32)
+    return _api_impresion
+
+
+class TrabajoImpresion:
+    """Una impresión elegida en el diálogo de Windows. Las páginas llegan rasterizadas por pdfium y se mandan por GDI."""
+
+    PPP_MAX = 300  # más resolución no se nota en texto impreso y multiplica la memoria por página
+
+    def __init__(self, hdc, nombre):
+        self.hdc, self.nombre = hdc, nombre
+        caps = api_impresion().gdi32.GetDeviceCaps
+        self.ppp = (caps(hdc, LOGPIXELSX), caps(hdc, LOGPIXELSY))
+        self.area = (caps(hdc, HORZRES), caps(hdc, VERTRES))
+        self.escala = min(max(self.ppp), self.PPP_MAX) / 72
+
+    @classmethod
+    def preguntar(cls, ventana, nombre):
+        """Abre el diálogo de impresión. Devuelve None si el usuario cancela."""
+        api = api_impresion()
+        dialogo = api.PRINTDLGW(lStructSize=ctypes.sizeof(api.PRINTDLGW), nCopies=1,
+                                Flags=PD_RETURNDC | PD_USEDEVMODECOPIESANDCOLLATE | PD_NOSELECTION
+                                | PD_NOPAGENUMS | PD_HIDEPRINTTOFILE)
+        try:
+            dialogo.hwndOwner = int(ventana.wm_frame(), 16)
+        except (tk.TclError, ValueError):
+            pass
+        aceptado = api.comdlg32.PrintDlgW(ctypes.byref(dialogo))
+        api.kernel32.GlobalFree(dialogo.hDevMode)
+        api.kernel32.GlobalFree(dialogo.hDevNames)
+        if not aceptado:
+            codigo = api.comdlg32.CommDlgExtendedError()
+            if codigo == 0:
+                return None
+            if codigo == PDERR_NODEFAULTPRN:
+                raise OSError("No hay ninguna impresora instalada en Windows.")
+            raise OSError(f"El diálogo de impresión falló (código 0x{codigo:X}).")
+        return cls(dialogo.hDC, nombre)
+
+    def _colocar(self, ancho_pt, alto_pt):
+        """Caja en píxeles del dispositivo: tamaño real, reducido solo si no entra en el área imprimible."""
+        area_x, area_y = self.area
+        rotar = (ancho_pt > alto_pt) != (area_x > area_y)
+        if rotar:
+            ancho_pt, alto_pt = alto_pt, ancho_pt
+        ancho, alto = ancho_pt / 72 * self.ppp[0], alto_pt / 72 * self.ppp[1]
+        factor = min(1, area_x / ancho, area_y / alto)
+        ancho, alto = round(ancho * factor), round(alto * factor)
+        x, y = (area_x - ancho) // 2, (area_y - alto) // 2
+        return (x, y, x + ancho, y + alto), rotar
+
+    def imprimir(self, imagenes, tamanos):
+        from PIL import ImageWin
+        api = api_impresion()
+        gdi = api.gdi32
+        info = api.DOCINFOW(cbSize=ctypes.sizeof(api.DOCINFOW), lpszDocName=self.nombre)
+        try:
+            if gdi.StartDocW(self.hdc, ctypes.byref(info)) <= 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                for imagen, (ancho_pt, alto_pt) in zip(imagenes, tamanos):
+                    caja, rotar = self._colocar(ancho_pt, alto_pt)
+                    if rotar:
+                        imagen = imagen.rotate(90, expand=True)
+                    if gdi.StartPage(self.hdc) <= 0:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    ImageWin.Dib(imagen).draw(self.hdc, caja)
+                    if gdi.EndPage(self.hdc) <= 0:
+                        raise ctypes.WinError(ctypes.get_last_error())
+            except Exception:
+                gdi.AbortDoc(self.hdc)
+                raise
+            gdi.EndDoc(self.hdc)
+        finally:
+            self.cancelar()
+
+    def cancelar(self):
+        if self.hdc:
+            api_impresion().gdi32.DeleteDC(self.hdc)
+            self.hdc = None
+
+
 def fuente(tamano, negrita=False):
     return ctk.CTkFont(size=tamano, weight="bold" if negrita else "normal")
 
@@ -558,6 +799,13 @@ def boton_secundario(master, **kwargs):
                     hover_color=PALETA["hover_suave"])
     opciones.update(kwargs)
     return ctk.CTkButton(master, **opciones)
+
+
+def pintar_opcion(boton, activo):
+    boton.configure(fg_color=PALETA["acento"] if activo else "transparent",
+                    hover_color=PALETA["acento_hover"] if activo else PALETA["hover_suave"],
+                    text_color=PALETA["texto_acento"] if activo else PALETA["texto_suave"],
+                    border_width=0 if activo else 1)
 
 
 class VistaPreviaPDF(ctk.CTkFrame):
@@ -829,6 +1077,8 @@ class VistaExistencia(ctk.CTkFrame):
         self.botones = {}
         self.frames = {}
         self.turno = "AM" if datetime.datetime.now().hour < 13 else "PM"
+        self.sede = CONFIG["sede_hora"]
+        self.hora = None
         self._panel_visible = False
         self._previa_pendiente = None
 
@@ -839,6 +1089,8 @@ class VistaExistencia(ctk.CTkFrame):
         self.previa = VistaPreviaPDF(self, mensaje=self.MENSAJE_SIN_PDF)
 
         self._construir_formulario()
+        for valor, boton in self.botones_sede.items():
+            pintar_opcion(boton, valor == self.sede)
         self.elegir_turno(self.turno)
         self._mostrar_panel(CONFIG["vista_previa_abierta"], guardar=False)
 
@@ -907,6 +1159,23 @@ class VistaExistencia(ctk.CTkFrame):
         self.btn_pm.pack(side="left")
         self.lbl_nombre = ctk.CTkLabel(card_turno, text="", font=fuente(11), text_color=PALETA["texto_suave"])
         self.lbl_nombre.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 16))
+        card_turno.grid_columnconfigure(0, weight=1)
+        ctk.CTkFrame(card_turno, height=1, fg_color=PALETA["borde"]).grid(row=3, column=0, sticky="ew", padx=20)
+        etiqueta_seccion(card_turno, "HORA EN EL PDF").grid(row=4, column=0, sticky="w", padx=20, pady=(16, 10))
+        botones_sede = ctk.CTkFrame(card_turno, fg_color="transparent")
+        botones_sede.grid(row=5, column=0, sticky="w", padx=20, pady=(0, 10))
+        self.botones_sede = {}
+        for valor, texto in SEDES.items():
+            boton = ctk.CTkButton(botones_sede, text=texto, width=110, height=36, corner_radius=8,
+                                  font=fuente(13, True), command=lambda v=valor: self.elegir_sede(v))
+            boton.pack(side="left", padx=(0, 8))
+            self.botones_sede[valor] = boton
+        self.btn_otra_hora = boton_secundario(botones_sede, text="↻  Otra hora", width=110, height=36,
+                                              corner_radius=8, font=fuente(12), command=self.nueva_hora)
+        self.btn_otra_hora.pack(side="left", padx=(8, 0))
+        self.lbl_hora = ctk.CTkLabel(card_turno, text="", font=fuente(11), justify="left")
+        self.lbl_hora.grid(row=6, column=0, sticky="w", padx=20, pady=(0, 16))
+        ajustar_al_ancho(self.lbl_hora, card_turno, margen=40)
 
         card_opciones = tarjeta(f)
         card_opciones.grid(row=4, column=0, sticky="ew", padx=32, pady=(0, 14))
@@ -927,8 +1196,10 @@ class VistaExistencia(ctk.CTkFrame):
         self.btn_abrir = boton_secundario(pie, text="Abrir PDF", width=100, height=36)
         self.btn_abrir.grid(row=0, column=1, padx=(0, 12))
         self.btn_abrir.grid_remove()
+        boton_secundario(pie, text="Imprimir", font=fuente(15, True), width=130, height=52, corner_radius=12,
+                         command=self.imprimir).grid(row=0, column=2, padx=(0, 10))
         ctk.CTkButton(pie, text="  Generar PDF  →", font=fuente(15, True), height=52, corner_radius=12,
-                      command=self.generar).grid(row=0, column=2)
+                      command=self.generar).grid(row=0, column=3)
 
     def _mostrar_panel(self, visible, guardar=True):
         self._panel_visible = visible
@@ -991,6 +1262,7 @@ class VistaExistencia(ctk.CTkFrame):
             self.frames[libro["erp"]] = frame
             self._pintar_libro(libro)
         self._actualizar_contador()
+        self._mostrar_hora()
         self.programar_vista_previa(0)
 
     def _pintar_libro(self, libro):
@@ -1057,12 +1329,47 @@ class VistaExistencia(ctk.CTkFrame):
     def elegir_turno(self, turno):
         self.turno = turno
         for boton, valor in ((self.btn_am, "AM"), (self.btn_pm, "PM")):
-            activo = valor == turno
-            boton.configure(fg_color=PALETA["acento"] if activo else "transparent",
-                            hover_color=PALETA["acento_hover"] if activo else PALETA["hover_suave"],
-                            text_color=PALETA["texto_acento"] if activo else PALETA["texto_suave"],
-                            border_width=0 if activo else 1)
+            pintar_opcion(boton, valor == turno)
         self.lbl_nombre.configure(text=nombre_reporte_existencia(turno))
+        self.nueva_hora()
+
+    def elegir_sede(self, sede):
+        self.sede = sede
+        for valor, boton in self.botones_sede.items():
+            pintar_opcion(boton, valor == sede)
+        guardar_config(sede_hora=sede)
+        self.nueva_hora()
+
+    def nueva_hora(self):
+        self.hora = elegir_hora(self.sede, self.turno, self.hora) if self.sede else None
+        self._mostrar_hora()
+        self.programar_vista_previa()
+
+    def _ubicacion_hora(self):
+        if not self.ruta_cargada:
+            return None
+        try:
+            return analizar_existencia(self.ruta_cargada)["hora"]
+        except Exception:
+            return None
+
+    def _mostrar_hora(self):
+        if not self.sede:
+            self.btn_otra_hora.pack_forget()
+            self.lbl_hora.configure(text="Se mantiene la hora original del PDF.", text_color=PALETA["texto_suave"])
+            return
+        self.btn_otra_hora.pack(side="left", padx=(8, 0))
+        ubicacion = self._ubicacion_hora()
+        if self.ruta_cargada and ubicacion is None:
+            self.lbl_hora.configure(text="No se encontró la hora (Date: …) en la cabecera de este PDF.",
+                                    text_color=PALETA["aviso_texto"])
+            return
+        inicio, fin = RANGOS_HORA[(self.sede, self.turno)]
+        rango = " – ".join(formatear_hora(datetime.time(m // 60, m % 60), "9:00 AM") for m in (inicio, fin))
+        momento = "Apertura" if self.turno == "AM" else "Cierre"
+        hora = formatear_hora(self.hora, ubicacion["texto"] if ubicacion else "10:13 AM")
+        self.lbl_hora.configure(text=f"{hora}   ·   {momento} en {SEDES[self.sede].lower()}: {rango}",
+                                text_color=PALETA["acento_texto"])
 
     def programar_vista_previa(self, demora=400):
         if not self._panel_visible:
@@ -1076,12 +1383,12 @@ class VistaExistencia(ctk.CTkFrame):
         if not self.ruta_cargada:
             self.previa.mostrar_mensaje(self.MENSAJE_SIN_PDF)
             return
-        ruta, diferencias = self.ruta_cargada, dict(self.diferencias)
+        ruta, diferencias, hora = self.ruta_cargada, dict(self.diferencias), self.hora
         perfil = self.app.perfil_actual()
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         self.app.renderizador.solicitar(
             "existencia",
-            lambda: renderizar_pdf(construir_existencia(ruta, diferencias, perfil, comentario), ESCALA_PREVIA),
+            lambda: renderizar_pdf(construir_existencia(ruta, diferencias, perfil, comentario, hora), ESCALA_PREVIA),
             self._recibir_vista_previa)
 
     def _recibir_vista_previa(self, resultado, error):
@@ -1090,29 +1397,41 @@ class VistaExistencia(ctk.CTkFrame):
         else:
             self.previa.mostrar_paginas(*resultado)
 
-    def generar(self):
+    def _construir_pdf(self):
+        """Valida el formulario y devuelve el PDF en bytes, o None si falta algo."""
         if not self.ruta_cargada:
             self.app.avisar("Seleccione un PDF")
-            return
+            return None
         if self.entry_pdf.get().strip() != self.ruta_cargada:
             self.app.avisar("La ruta cambió: presiona Enter o Recargar para cargar los libros del nuevo PDF.")
-            return
+            return None
         perfil = self.app.perfil_actual()
         if perfil not in PERFILES:
             self.app.avisar("Seleccione un perfil valido")
-            return
-        destino = self.app.pedir_destino(nombre_reporte_existencia(self.turno), "Guardar reporte como")
-        if not destino:
-            return
+            return None
+        if self.hora and self._ubicacion_hora() is None:
+            self.app.avisar("No se encontró la hora en la cabecera del PDF. Elige «Sin cambio» para generarlo "
+                            "con la hora original.")
+            return None
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         try:
-            datos = construir_existencia(self.ruta_cargada, self.diferencias, perfil, comentario)
-            with open(destino, "wb") as f:
-                f.write(datos)
+            return construir_existencia(self.ruta_cargada, self.diferencias, perfil, comentario, self.hora)
         except Exception as e:
             self.app.mostrar_error("No se pudo generar el PDF", e)
+            return None
+
+    def generar(self):
+        datos = self._construir_pdf()
+        if datos is None:
             return
-        self.app.mostrar_guardado(self.lbl_estado, self.btn_abrir, destino)
+        destino = self.app.pedir_destino(nombre_reporte_existencia(self.turno), "Guardar reporte como")
+        if destino:
+            self.app.guardar_pdf(datos, destino, self.lbl_estado, self.btn_abrir)
+
+    def imprimir(self):
+        datos = self._construir_pdf()
+        if datos is not None:
+            self.app.imprimir(datos, nombre_reporte_existencia(self.turno), self.lbl_estado, self.btn_abrir)
 
 
 class VistaCaja(ctk.CTkFrame):
@@ -1171,8 +1490,13 @@ class VistaCaja(ctk.CTkFrame):
         self.txt_comentarios.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
         self.txt_comentarios.bind("<KeyRelease>", lambda e: self.programar_vista_previa())
 
-        ctk.CTkButton(c, text="  Firmar y guardar  →", font=fuente(15, True), height=52, corner_radius=12,
-                      command=self.generar).grid(row=5, column=0, sticky="ew", padx=(32, 8), pady=(4, 0))
+        acciones = ctk.CTkFrame(c, fg_color="transparent")
+        acciones.grid(row=5, column=0, sticky="ew", padx=(32, 8), pady=(4, 0))
+        acciones.grid_columnconfigure(1, weight=1)
+        boton_secundario(acciones, text="Imprimir", font=fuente(15, True), width=110, height=52, corner_radius=12,
+                         command=self.imprimir).grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkButton(acciones, text="  Firmar y guardar  →", font=fuente(15, True), height=52, corner_radius=12,
+                      command=self.generar).grid(row=0, column=1, sticky="ew")
         self.lbl_estado = ctk.CTkLabel(c, text="", font=fuente(12), text_color=PALETA["acento_texto"],
                                        wraplength=320, justify="left")
         self.lbl_estado.grid(row=6, column=0, sticky="w", padx=(32, 8), pady=(8, 0))
@@ -1262,31 +1586,41 @@ class VistaCaja(ctk.CTkFrame):
         else:
             self.previa.mostrar_paginas(*resultado)
 
-    def generar(self):
+    def _construir_pdf(self):
+        """Valida el formulario y devuelve el PDF en bytes, o None si falta algo."""
         if not self.ruta_cargada:
             self.app.avisar("Seleccione un PDF")
-            return
+            return None
         if self.entry_pdf.get().strip() != self.ruta_cargada:
             self.app.avisar("La ruta cambió: presiona Enter para cargar el nuevo PDF antes de firmarlo.")
-            return
+            return None
         perfil = self.app.perfil_actual()
         if perfil not in PERFILES:
             self.app.avisar("Seleccione un perfil valido")
-            return
-        iniciales = obtener_iniciales(PERFILES[perfil]["nombre"])
-        nombre_default = f"{iniciales} - {datetime.datetime.now():%Y%m%d}.pdf"
-        destino = self.app.pedir_destino(nombre_default, "Guardar reporte de caja como")
-        if not destino:
-            return
+            return None
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         try:
-            datos = construir_caja(self.ruta_cargada, perfil, comentario, self.previa.resaltados)
-            with open(destino, "wb") as f:
-                f.write(datos)
+            return construir_caja(self.ruta_cargada, perfil, comentario, self.previa.resaltados)
         except Exception as e:
             self.app.mostrar_error("No se pudo generar el PDF", e)
+            return None
+
+    def _nombre_archivo(self):
+        iniciales = obtener_iniciales(PERFILES[self.app.perfil_actual()]["nombre"])
+        return f"{iniciales} - {datetime.datetime.now():%Y%m%d}.pdf"
+
+    def generar(self):
+        datos = self._construir_pdf()
+        if datos is None:
             return
-        self.app.mostrar_guardado(self.lbl_estado, self.btn_abrir, destino)
+        destino = self.app.pedir_destino(self._nombre_archivo(), "Guardar reporte de caja como")
+        if destino:
+            self.app.guardar_pdf(datos, destino, self.lbl_estado, self.btn_abrir)
+
+    def imprimir(self):
+        datos = self._construir_pdf()
+        if datos is not None:
+            self.app.imprimir(datos, self._nombre_archivo(), self.lbl_estado, self.btn_abrir)
 
 
 class App:
@@ -1294,6 +1628,7 @@ class App:
         self.ventana = ventana
         self.menus_perfil = []
         self.vista_actual = None
+        self._impresiones = 0
         ventana.title("Sistema Control de Stock")
         ventana.geometry("1180x820")
         ventana.minsize(1000, 640)
@@ -1455,6 +1790,53 @@ class App:
 
         boton_abrir.configure(command=abrir)
         boton_abrir.grid()
+
+    def guardar_pdf(self, datos_pdf, destino, etiqueta, boton_abrir):
+        try:
+            with open(destino, "wb") as f:
+                f.write(datos_pdf)
+        except Exception as e:
+            self.mostrar_error("No se pudo guardar el PDF", e)
+            return
+        self.mostrar_guardado(etiqueta, boton_abrir, destino)
+
+    def imprimir(self, datos_pdf, nombre, etiqueta, boton_abrir):
+        if os.name != "nt":
+            # Sin el diálogo de Windows: se abre el PDF para imprimirlo desde el visor.
+            try:
+                ruta = os.path.join(tempfile.mkdtemp(prefix="stockcontrol-"), nombre)
+                with open(ruta, "wb") as f:
+                    f.write(datos_pdf)
+                abrir_archivo(ruta)
+            except Exception as e:
+                self.mostrar_error("No se pudo abrir el PDF para imprimir", e)
+            return
+        try:
+            trabajo = TrabajoImpresion.preguntar(self.ventana, nombre)
+        except Exception as e:
+            self.mostrar_error("No se pudo imprimir", e)
+            return
+        if trabajo is None:
+            return
+        boton_abrir.grid_remove()
+        etiqueta.configure(text="Enviando a la impresora…", text_color=PALETA["texto_suave"])
+
+        def al_terminar(resultado, error):
+            try:
+                if error:
+                    raise error
+                trabajo.imprimir(*resultado)
+            except Exception as e:
+                trabajo.cancelar()
+                etiqueta.configure(text="")
+                self.mostrar_error("No se pudo imprimir", e)
+                return
+            etiqueta.configure(text="✔  Enviado a la impresora", text_color=PALETA["acento_texto"])
+
+        # pdfium no admite hilos en paralelo: se rasteriza en el mismo hilo que las vistas previas.
+        self._impresiones += 1
+        self.renderizador.solicitar(f"impresion-{self._impresiones}",
+                                    lambda: renderizar_pdf(datos_pdf, trabajo.escala), al_terminar)
 
     def abrir_perfiles(self):
         """Ventana para agregar, editar o eliminar perfiles (código, nombre, firma)."""
