@@ -18,7 +18,7 @@ import sys
 import json
 import shutil
 
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 
 # Las librerías PDF tardan en importarse: se cargan en un hilo mientras se ve la pantalla de carga.
 pdfplumber  = None
@@ -149,7 +149,7 @@ RANGOS_HORA = {
     ("centro", "AM"): (7 * 60 + 45, 8 * 60),
     ("modulo", "AM"): (9 * 60 + 45, 10 * 60),
     ("centro", "PM"): (20 * 60, 20 * 60 + 15),
-    ("modulo", "PM"): (21 * 60 + 45, 22 * 60),
+    ("modulo", "PM"): (22 * 60, 22 * 60 + 10),
 }
 
 CONFIG_DEFAULT = {
@@ -159,6 +159,8 @@ CONFIG_DEFAULT = {
     "carpeta_destino": "",
     "vista_previa_abierta": False,
     "sede_hora": "",
+    "sede_caja": "",
+    "marcar_y_firmar": True,
 }
 
 
@@ -175,8 +177,9 @@ def cargar_config():
         pass
     if config["tema"] not in ("light", "dark"):
         config["tema"] = "dark"
-    if config["sede_hora"] not in SEDES:
-        config["sede_hora"] = ""
+    for clave in ("sede_hora", "sede_caja"):
+        if config[clave] not in SEDES:
+            config[clave] = ""
     return config
 
 
@@ -340,15 +343,16 @@ def fuente_reportlab(nombre_pdf):
     return "Helvetica" + ("", "-Bold", "-Oblique", "-BoldOblique")[estilo]
 
 
-def _ubicar_hora(pagina):
-    """Busca la hora de la línea "Date: dd/mm/aaaa hh:mm AM" de la cabecera."""
-    palabras = pagina.extract_words(extra_attrs=["fontname", "size"])
-    etiqueta = next((p for p in palabras if p["text"].lower().rstrip(":") in ("date", "fecha")
-                     and p["top"] < pagina.height / 4), None)
-    if etiqueta is None:
-        return None
-    linea = sorted((p for p in palabras if abs(p["top"] - etiqueta["top"]) < 2 and p["x0"] > etiqueta["x0"]),
-                   key=lambda p: p["x0"])
+PATRON_FECHA = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
+
+
+def _palabra_siguiente(palabras, palabra):
+    """La palabra que sigue a la derecha en la misma línea."""
+    derecha = [p for p in palabras if abs(p["top"] - palabra["top"]) < 2 and p["x0"] >= palabra["x1"]]
+    return min(derecha, key=lambda p: p["x0"], default=None)
+
+
+def _hora_en_linea(pagina, linea):
     inicio = next((i for i, p in enumerate(linea) if re.match(r"\d{1,2}:\d{2}", p["text"])), None)
     if inicio is None:
         return None
@@ -361,6 +365,7 @@ def _ubicar_hora(pagina):
     if partes is None:
         return None
     primera = partes[0]
+    fecha = next((p for p in reversed(linea[:inicio]) if PATRON_FECHA.match(p["text"])), None)
     char = next((c for c in pagina.chars
                  if abs(c["x0"] - primera["x0"]) < 0.5 and abs(c["top"] - primera["top"]) < 1), None)
     base = char["matrix"][5] if char and "matrix" in char else pagina.height - primera["bottom"] + primera["size"] * 0.21
@@ -368,20 +373,43 @@ def _ubicar_hora(pagina):
         "texto": " ".join(p["text"] for p in partes),
         "x0": primera["x0"], "x1": partes[-1]["x1"],
         "top": min(p["top"] for p in partes), "bottom": max(p["bottom"] for p in partes),
+        "fecha": {"texto": fecha["text"], "x0": fecha["x0"]} if fecha else None,
+        # Una línea en la mitad derecha va alineada a la derecha: el texto nuevo conserva el borde derecho.
+        "derecha": partes[-1]["x1"] > pagina.width / 2,
         "base": base, "fuente": fuente_reportlab(primera["fontname"]), "tamano": primera["size"],
     }
 
 
-def dibujar_hora(can, hora, ubicacion, alto_pagina):
-    """Tapa la hora original con un rectángulo blanco y escribe la nueva en el mismo lugar y fuente."""
+def _ubicar_hora(pagina):
+    """Ubica la fecha y la hora de la línea "Date: dd/mm/aaaa hh:mm AM" de la cabecera."""
+    palabras = pagina.extract_words(extra_attrs=["fontname", "size"])
+    for etiqueta in palabras:
+        if etiqueta["top"] > pagina.height / 4 or etiqueta["text"].lower().rstrip(":") not in ("date", "fecha"):
+            continue
+        linea = sorted((p for p in palabras if abs(p["top"] - etiqueta["top"]) < 2 and p["x0"] > etiqueta["x0"]),
+                       key=lambda p: p["x0"])
+        ubicacion = _hora_en_linea(pagina, linea)
+        if ubicacion:
+            return ubicacion
+    return None
+
+
+def dibujar_hora(can, hora, ubicacion, alto_pagina, fecha=None):
+    """Tapa la hora original (y la fecha, si se pasa una) con blanco y escribe la nueva en el mismo lugar y fuente."""
     u = ubicacion
+    texto, x0 = formatear_hora(hora, u["texto"]), u["x0"]
+    if fecha and u["fecha"]:
+        texto, x0 = f"{fecha} {texto}", u["fecha"]["x0"]
     can.saveState()
     can.setFillColor(colors_mod.white)
-    can.rect(u["x0"] - 0.5, alto_pagina - u["bottom"] - 0.5, u["x1"] - u["x0"] + 1, u["bottom"] - u["top"] + 1,
+    can.rect(x0 - 0.5, alto_pagina - u["bottom"] - 0.5, u["x1"] - x0 + 1, u["bottom"] - u["top"] + 1,
              stroke=0, fill=1)
     can.setFillColor(colors_mod.black)
     can.setFont(u["fuente"], u["tamano"])
-    can.drawString(u["x0"], u["base"], formatear_hora(hora, u["texto"]))
+    if u["derecha"]:
+        can.drawRightString(u["x1"], u["base"], texto)
+    else:
+        can.drawString(x0, u["base"], texto)
     can.restoreState()
 
 
@@ -417,14 +445,8 @@ def nombre_reporte_existencia(turno):
     return f"Inventory Report {datetime.datetime.now():%Y%m%d}-{turno}.pdf"
 
 
-def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario, hora=None):
-    """Devuelve el PDF de Existencia de Textos firmado, en bytes. Con hora, reemplaza la de la cabecera."""
-    datos  = analizar_existencia(ruta_pdf)
-    packet = io.BytesIO()
-    # El overlay debe medir lo mismo que la página: merge_page recorta lo que quede fuera de su tamaño.
-    can    = canvas_mod.Canvas(packet, pagesize=datos["tamano"])
-    if hora and datos["hora"]:
-        dibujar_hora(can, hora, datos["hora"], datos["tamano"][1])
+def dibujar_marcas_existencia(can, datos, excepciones, perfil_id, comentario):
+    """Checks, diferencias por libro, comentarios y firma."""
     can.setFont("Helvetica", 8)
 
     x_stock_ok = 495
@@ -456,6 +478,19 @@ def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario, hora=None
     if y_firma is None:
         y_firma = 325  # el formato cambió y no se detectó la línea de firma
     agregar_firma_y_nombre(can, perfil_id, y_firma)
+
+
+def construir_existencia(ruta_pdf, excepciones, perfil_id, comentario, hora=None, marcar=True):
+    """Devuelve el PDF de Existencia de Textos en bytes. Con hora, reemplaza la de la cabecera;
+    con marcar=False solo cambia la hora (sin checks, comentarios ni firma)."""
+    datos  = analizar_existencia(ruta_pdf)
+    packet = io.BytesIO()
+    # El overlay debe medir lo mismo que la página: merge_page recorta lo que quede fuera de su tamaño.
+    can    = canvas_mod.Canvas(packet, pagesize=datos["tamano"])
+    if hora and datos["hora"]:
+        dibujar_hora(can, hora, datos["hora"], datos["tamano"][1])
+    if marcar:
+        dibujar_marcas_existencia(can, datos, excepciones, perfil_id, comentario)
     can.save()
     packet.seek(0)
 
@@ -475,9 +510,22 @@ def obtener_iniciales(nombre):
     return "".join(p[0].upper() for p in nombre.split() if p)
 
 
+def _fecha_transacciones(palabras):
+    """Último día de "Del dd/mm/aaaa al dd/mm/aaaa"; si no está, el de "FECHA: dd/mm/aaaa"."""
+    for etiquetas in (("al",), ("fecha:", "fecha")):
+        for p in palabras:
+            if p["text"].lower() in etiquetas:
+                siguiente = _palabra_siguiente(palabras, p)
+                if siguiente and PATRON_FECHA.match(siguiente["text"]):
+                    return siguiente["text"]
+    return None
+
+
 def _leer_caja(ruta_pdf):
     with pdfplumber.open(ruta_pdf) as pdf:
         tamanos  = [(p.width, p.height) for p in pdf.pages]
+        horas    = [_ubicar_hora(p) for p in pdf.pages]
+        fecha    = _fecha_transacciones(pdf.pages[0].extract_words())
         palabras = pdf.pages[-1].extract_words()
     alto = tamanos[-1][1]
 
@@ -490,7 +538,7 @@ def _leer_caja(ruta_pdf):
         ancla = {"x": max(p["x1"] for p in banda) + 20, "y": alto - top_cabecera}
 
     y_leyenda = next((alto - p["bottom"] for p in palabras if p["text"].startswith("Leyenda")), None)
-    return {"tamanos": tamanos, "ancla": ancla, "y_leyenda": y_leyenda}
+    return {"tamanos": tamanos, "ancla": ancla, "y_leyenda": y_leyenda, "horas": horas, "fecha": fecha}
 
 
 def analizar_caja(ruta_pdf):
@@ -542,17 +590,21 @@ def dibujar_comentario_caja(can, comentario, y_leyenda):
             yy -= 11
 
 
-def construir_caja(ruta_pdf, perfil_id, comentario="", resaltados=()):
-    """Devuelve el Reporte de Caja firmado, en bytes. Los resaltados usan puntos PDF desde arriba."""
+def construir_caja(ruta_pdf, perfil_id, comentario="", resaltados=(), hora=None):
+    """Devuelve el Reporte de Caja firmado, en bytes. Los resaltados usan puntos PDF desde arriba.
+    Con hora, la cabecera pasa a decir el día de las transacciones a esa hora."""
     datos   = analizar_caja(ruta_pdf)
     tamanos = datos["tamanos"]
     ultima  = len(tamanos) - 1
     perfil  = PERFILES.get(perfil_id)
+    con_hora = {i for i, u in enumerate(datos["horas"]) if u} if hora else set()
 
     packet = io.BytesIO()
     can = canvas_mod.Canvas(packet, pagesize=tamanos[0])
     for i, (ancho, alto) in enumerate(tamanos):
         can.setPageSize((ancho, alto))
+        if i in con_hora:
+            dibujar_hora(can, hora, datos["horas"][i], alto, fecha=datos["fecha"])
         dibujar_resaltados(can, [r for r in resaltados if r["pagina"] == i], alto)
         if i == ultima:
             if perfil:
@@ -565,7 +617,7 @@ def construir_caja(ruta_pdf, perfil_id, comentario="", resaltados=()):
 
     original = PdfReader(ruta_pdf)
     overlay  = PdfReader(packet)
-    con_overlay = {r["pagina"] for r in resaltados} | {ultima}
+    con_overlay = {r["pagina"] for r in resaltados} | {ultima} | con_hora
     writer = PdfWriter()
     for i, pagina in enumerate(original.pages):
         if i in con_overlay:
@@ -806,6 +858,75 @@ def pintar_opcion(boton, activo):
                     hover_color=PALETA["acento_hover"] if activo else PALETA["hover_suave"],
                     text_color=PALETA["texto_acento"] if activo else PALETA["texto_suave"],
                     border_width=0 if activo else 1)
+
+
+class SelectorHora(ctk.CTkFrame):
+    """Botones Sin cambio / Centro / Módulo con "Otra hora". Llama a al_cambiar cada vez que cambia la hora."""
+
+    def __init__(self, master, clave_config, turno, al_cambiar, texto_sin_cambio, ancho_boton=110):
+        super().__init__(master, fg_color="transparent")
+        self.clave_config = clave_config
+        self.turno = turno
+        self.al_cambiar = al_cambiar
+        self.texto_sin_cambio = texto_sin_cambio
+        self.sede = CONFIG[clave_config]
+        self.hora = None
+        self.grid_columnconfigure(0, weight=1)
+
+        fila = ctk.CTkFrame(self, fg_color="transparent")
+        fila.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        self.botones = {}
+        for valor, texto in SEDES.items():
+            boton = ctk.CTkButton(fila, text=texto, width=ancho_boton, height=36, corner_radius=8,
+                                  font=fuente(13, True), command=lambda v=valor: self.elegir_sede(v))
+            boton.pack(side="left", padx=(0, 8))
+            pintar_opcion(boton, valor == self.sede)
+            self.botones[valor] = boton
+
+        self.lbl = ctk.CTkLabel(self, text="", font=fuente(11), justify="left", anchor="w")
+        self.lbl.grid(row=1, column=0, sticky="ew")
+        ajustar_al_ancho(self.lbl, self, margen=130)
+        self.btn_otra = boton_secundario(self, text="↻  Otra hora", width=110, height=30, corner_radius=8,
+                                         font=fuente(12), command=self.nueva_hora)
+        self.btn_otra.grid(row=1, column=1, sticky="e", padx=(10, 0))
+        self._sortear()
+
+    def cambiar_turno(self, turno):
+        self.turno = turno
+        self.nueva_hora()
+
+    def elegir_sede(self, sede):
+        self.sede = sede
+        for valor, boton in self.botones.items():
+            pintar_opcion(boton, valor == sede)
+        guardar_config(**{self.clave_config: sede})
+        self.nueva_hora()
+
+    def nueva_hora(self):
+        self._sortear()
+        self.al_cambiar()
+
+    def _sortear(self):
+        self.hora = elegir_hora(self.sede, self.turno, self.hora) if self.sede else None
+
+    def mostrar(self, muestra="10:13 AM", fecha=None, aviso=None):
+        """Resume lo que se escribirá en el PDF, con el formato de la hora original (muestra)."""
+        if not self.sede:
+            self.btn_otra.grid_remove()
+            self.lbl.configure(text=self.texto_sin_cambio, text_color=PALETA["texto_suave"])
+            return
+        self.btn_otra.grid()
+        if aviso:
+            self.lbl.configure(text=aviso, text_color=PALETA["aviso_texto"])
+            return
+        inicio, fin = RANGOS_HORA[(self.sede, self.turno)]
+        rango = " – ".join(formatear_hora(datetime.time(m // 60, m % 60), "9:00 AM") for m in (inicio, fin))
+        momento = "Apertura" if self.turno == "AM" else "Cierre"
+        hora = formatear_hora(self.hora, muestra)
+        if fecha:
+            hora = f"{fecha} {hora}"
+        self.lbl.configure(text=f"{hora}\n{momento} en {SEDES[self.sede].lower()}: {rango}",
+                           text_color=PALETA["acento_texto"])
 
 
 class VistaPreviaPDF(ctk.CTkFrame):
@@ -1077,8 +1198,6 @@ class VistaExistencia(ctk.CTkFrame):
         self.botones = {}
         self.frames = {}
         self.turno = "AM" if datetime.datetime.now().hour < 13 else "PM"
-        self.sede = CONFIG["sede_hora"]
-        self.hora = None
         self._panel_visible = False
         self._previa_pendiente = None
 
@@ -1089,9 +1208,8 @@ class VistaExistencia(ctk.CTkFrame):
         self.previa = VistaPreviaPDF(self, mensaje=self.MENSAJE_SIN_PDF)
 
         self._construir_formulario()
-        for valor, boton in self.botones_sede.items():
-            pintar_opcion(boton, valor == self.sede)
         self.elegir_turno(self.turno)
+        self._aplicar_marcar()
         self._mostrar_panel(CONFIG["vista_previa_abierta"], guardar=False)
 
     def _construir_formulario(self):
@@ -1117,12 +1235,19 @@ class VistaExistencia(ctk.CTkFrame):
         etiqueta_seccion(card_pdf, "ARCHIVO FUENTE").grid(row=0, column=0, columnspan=2, sticky="w",
                                                           padx=20, pady=(16, 6))
         self.entry_pdf = ctk.CTkEntry(card_pdf, placeholder_text="Ruta del archivo PDF…", height=40, corner_radius=8)
-        self.entry_pdf.grid(row=1, column=0, sticky="ew", padx=(20, 8), pady=(0, 16))
+        self.entry_pdf.grid(row=1, column=0, sticky="ew", padx=(20, 8), pady=(0, 14))
         self.entry_pdf.bind("<Return>", lambda e: self.cargar_libros())
         ctk.CTkButton(card_pdf, text="Buscar", width=110, height=40, corner_radius=8,
-                      command=self.elegir_pdf).grid(row=1, column=1, padx=(0, 20), pady=(0, 16))
+                      command=self.elegir_pdf).grid(row=1, column=1, padx=(0, 20), pady=(0, 14))
+        modo = ctk.CTkFrame(card_pdf, fg_color="transparent")
+        modo.grid(row=2, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 16))
+        self.marcar_var = ctk.BooleanVar(master=self, value=CONFIG["marcar_y_firmar"])
+        ctk.CTkSwitch(modo, text="Marcar libros y firmar", variable=self.marcar_var, font=fuente(12),
+                      command=self._cambiar_marcar).pack(side="left")
+        self.lbl_modo = ctk.CTkLabel(modo, text="", font=fuente(11), text_color=PALETA["texto_suave"])
+        self.lbl_modo.pack(side="left", padx=(14, 0))
 
-        card_libros = tarjeta(f)
+        card_libros = self.card_libros = tarjeta(f)
         card_libros.grid(row=2, column=0, sticky="ew", padx=32, pady=(0, 14))
         card_libros.grid_columnconfigure(0, weight=1)
         cab_libros = ctk.CTkFrame(card_libros, fg_color="transparent")
@@ -1162,22 +1287,11 @@ class VistaExistencia(ctk.CTkFrame):
         card_turno.grid_columnconfigure(0, weight=1)
         ctk.CTkFrame(card_turno, height=1, fg_color=PALETA["borde"]).grid(row=3, column=0, sticky="ew", padx=20)
         etiqueta_seccion(card_turno, "HORA EN EL PDF").grid(row=4, column=0, sticky="w", padx=20, pady=(16, 10))
-        botones_sede = ctk.CTkFrame(card_turno, fg_color="transparent")
-        botones_sede.grid(row=5, column=0, sticky="w", padx=20, pady=(0, 10))
-        self.botones_sede = {}
-        for valor, texto in SEDES.items():
-            boton = ctk.CTkButton(botones_sede, text=texto, width=110, height=36, corner_radius=8,
-                                  font=fuente(13, True), command=lambda v=valor: self.elegir_sede(v))
-            boton.pack(side="left", padx=(0, 8))
-            self.botones_sede[valor] = boton
-        self.btn_otra_hora = boton_secundario(botones_sede, text="↻  Otra hora", width=110, height=36,
-                                              corner_radius=8, font=fuente(12), command=self.nueva_hora)
-        self.btn_otra_hora.pack(side="left", padx=(8, 0))
-        self.lbl_hora = ctk.CTkLabel(card_turno, text="", font=fuente(11), justify="left")
-        self.lbl_hora.grid(row=6, column=0, sticky="w", padx=20, pady=(0, 16))
-        ajustar_al_ancho(self.lbl_hora, card_turno, margen=40)
+        self.selector_hora = SelectorHora(card_turno, "sede_hora", self.turno, self._hora_cambiada,
+                                          "Se mantiene la hora original del PDF.")
+        self.selector_hora.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 16))
 
-        card_opciones = tarjeta(f)
+        card_opciones = self.card_opciones = tarjeta(f)
         card_opciones.grid(row=4, column=0, sticky="ew", padx=32, pady=(0, 14))
         card_opciones.grid_columnconfigure(0, weight=1)
         etiqueta_seccion(card_opciones, "PERFIL").grid(row=0, column=0, sticky="w", padx=20, pady=(16, 6))
@@ -1331,17 +1445,25 @@ class VistaExistencia(ctk.CTkFrame):
         for boton, valor in ((self.btn_am, "AM"), (self.btn_pm, "PM")):
             pintar_opcion(boton, valor == turno)
         self.lbl_nombre.configure(text=nombre_reporte_existencia(turno))
-        self.nueva_hora()
+        self.selector_hora.cambiar_turno(turno)
 
-    def elegir_sede(self, sede):
-        self.sede = sede
-        for valor, boton in self.botones_sede.items():
-            pintar_opcion(boton, valor == sede)
-        guardar_config(sede_hora=sede)
-        self.nueva_hora()
+    def _cambiar_marcar(self):
+        guardar_config(marcar_y_firmar=self.marcar_var.get())
+        self._aplicar_marcar()
+        self.programar_vista_previa(0)
 
-    def nueva_hora(self):
-        self.hora = elegir_hora(self.sede, self.turno, self.hora) if self.sede else None
+    def _aplicar_marcar(self):
+        """Sin marcar, los libros, el perfil y los comentarios no se usan: se ocultan."""
+        if self.marcar_var.get():
+            self.card_libros.grid()
+            self.card_opciones.grid()
+            self.lbl_modo.configure(text="")
+        else:
+            self.card_libros.grid_remove()
+            self.card_opciones.grid_remove()
+            self.lbl_modo.configure(text="Apagado: solo se cambia la hora del PDF.")
+
+    def _hora_cambiada(self):
         self._mostrar_hora()
         self.programar_vista_previa()
 
@@ -1354,22 +1476,11 @@ class VistaExistencia(ctk.CTkFrame):
             return None
 
     def _mostrar_hora(self):
-        if not self.sede:
-            self.btn_otra_hora.pack_forget()
-            self.lbl_hora.configure(text="Se mantiene la hora original del PDF.", text_color=PALETA["texto_suave"])
-            return
-        self.btn_otra_hora.pack(side="left", padx=(8, 0))
         ubicacion = self._ubicacion_hora()
+        aviso = None
         if self.ruta_cargada and ubicacion is None:
-            self.lbl_hora.configure(text="No se encontró la hora (Date: …) en la cabecera de este PDF.",
-                                    text_color=PALETA["aviso_texto"])
-            return
-        inicio, fin = RANGOS_HORA[(self.sede, self.turno)]
-        rango = " – ".join(formatear_hora(datetime.time(m // 60, m % 60), "9:00 AM") for m in (inicio, fin))
-        momento = "Apertura" if self.turno == "AM" else "Cierre"
-        hora = formatear_hora(self.hora, ubicacion["texto"] if ubicacion else "10:13 AM")
-        self.lbl_hora.configure(text=f"{hora}   ·   {momento} en {SEDES[self.sede].lower()}: {rango}",
-                                text_color=PALETA["acento_texto"])
+            aviso = "No se encontró la hora (Date: …) en la cabecera de este PDF."
+        self.selector_hora.mostrar(ubicacion["texto"] if ubicacion else "10:13 AM", aviso=aviso)
 
     def programar_vista_previa(self, demora=400):
         if not self._panel_visible:
@@ -1383,12 +1494,14 @@ class VistaExistencia(ctk.CTkFrame):
         if not self.ruta_cargada:
             self.previa.mostrar_mensaje(self.MENSAJE_SIN_PDF)
             return
-        ruta, diferencias, hora = self.ruta_cargada, dict(self.diferencias), self.hora
+        ruta, diferencias = self.ruta_cargada, dict(self.diferencias)
+        hora, marcar = self.selector_hora.hora, self.marcar_var.get()
         perfil = self.app.perfil_actual()
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         self.app.renderizador.solicitar(
             "existencia",
-            lambda: renderizar_pdf(construir_existencia(ruta, diferencias, perfil, comentario, hora), ESCALA_PREVIA),
+            lambda: renderizar_pdf(construir_existencia(ruta, diferencias, perfil, comentario, hora, marcar),
+                                   ESCALA_PREVIA),
             self._recibir_vista_previa)
 
     def _recibir_vista_previa(self, resultado, error):
@@ -1405,17 +1518,21 @@ class VistaExistencia(ctk.CTkFrame):
         if self.entry_pdf.get().strip() != self.ruta_cargada:
             self.app.avisar("La ruta cambió: presiona Enter o Recargar para cargar los libros del nuevo PDF.")
             return None
+        hora, marcar = self.selector_hora.hora, self.marcar_var.get()
         perfil = self.app.perfil_actual()
-        if perfil not in PERFILES:
+        if marcar and perfil not in PERFILES:
             self.app.avisar("Seleccione un perfil valido")
             return None
-        if self.hora and self._ubicacion_hora() is None:
+        if not marcar and not hora:
+            self.app.avisar("No hay nada que cambiar: elige Centro o Módulo, o activa «Marcar libros y firmar».")
+            return None
+        if hora and self._ubicacion_hora() is None:
             self.app.avisar("No se encontró la hora en la cabecera del PDF. Elige «Sin cambio» para generarlo "
                             "con la hora original.")
             return None
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         try:
-            return construir_existencia(self.ruta_cargada, self.diferencias, perfil, comentario, self.hora)
+            return construir_existencia(self.ruta_cargada, self.diferencias, perfil, comentario, hora, marcar)
         except Exception as e:
             self.app.mostrar_error("No se pudo generar el PDF", e)
             return None
@@ -1441,6 +1558,7 @@ class VistaCaja(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.app = app
         self.ruta_cargada = ""
+        self._datos = None
         self._previa_pendiente = None
         self._muestras = {}
 
@@ -1454,6 +1572,7 @@ class VistaCaja(ctk.CTkFrame):
         self.previa.grid(row=0, column=1, sticky="nsew", padx=(4, 24), pady=(24, 24))
 
         self._construir_controles()
+        self._mostrar_hora()
 
     def _construir_controles(self):
         c = self.controles
@@ -1475,12 +1594,21 @@ class VistaCaja(ctk.CTkFrame):
         ctk.CTkButton(card_pdf, text="Buscar", width=90, height=40, corner_radius=8,
                       command=self.elegir_pdf).grid(row=1, column=1, padx=(0, 20), pady=(0, 16))
 
+        card_hora = tarjeta(c)
+        card_hora.grid(row=3, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        card_hora.grid_columnconfigure(0, weight=1)
+        etiqueta_seccion(card_hora, "FECHA Y HORA DEL CIERRE").grid(row=0, column=0, sticky="w", padx=20,
+                                                                    pady=(16, 10))
+        self.selector_hora = SelectorHora(card_hora, "sede_caja", "PM", self._hora_cambiada,
+                                          "Se mantiene la fecha y hora original del PDF.", ancho_boton=80)
+        self.selector_hora.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
+
         card_resaltar = tarjeta(c)
-        card_resaltar.grid(row=3, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        card_resaltar.grid(row=4, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
         self._construir_resaltado(card_resaltar)
 
         card_perfil = tarjeta(c)
-        card_perfil.grid(row=4, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
+        card_perfil.grid(row=5, column=0, sticky="ew", padx=(32, 8), pady=(0, 10))
         card_perfil.grid_columnconfigure(0, weight=1)
         etiqueta_seccion(card_perfil, "PERFIL").grid(row=0, column=0, sticky="w", padx=20, pady=(16, 6))
         self.app.crear_selector_perfil(card_perfil).grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
@@ -1490,18 +1618,13 @@ class VistaCaja(ctk.CTkFrame):
         self.txt_comentarios.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
         self.txt_comentarios.bind("<KeyRelease>", lambda e: self.programar_vista_previa())
 
-        acciones = ctk.CTkFrame(c, fg_color="transparent")
-        acciones.grid(row=5, column=0, sticky="ew", padx=(32, 8), pady=(4, 0))
-        acciones.grid_columnconfigure(1, weight=1)
-        boton_secundario(acciones, text="Imprimir", font=fuente(15, True), width=110, height=52, corner_radius=12,
-                         command=self.imprimir).grid(row=0, column=0, padx=(0, 8))
-        ctk.CTkButton(acciones, text="  Firmar y guardar  →", font=fuente(15, True), height=52, corner_radius=12,
-                      command=self.generar).grid(row=0, column=1, sticky="ew")
+        ctk.CTkButton(c, text="  Firmar y guardar  →", font=fuente(15, True), height=52, corner_radius=12,
+                      command=self.generar).grid(row=6, column=0, sticky="ew", padx=(32, 8), pady=(4, 0))
         self.lbl_estado = ctk.CTkLabel(c, text="", font=fuente(12), text_color=PALETA["acento_texto"],
                                        wraplength=320, justify="left")
-        self.lbl_estado.grid(row=6, column=0, sticky="w", padx=(32, 8), pady=(8, 0))
+        self.lbl_estado.grid(row=7, column=0, sticky="w", padx=(32, 8), pady=(8, 0))
         self.btn_abrir = boton_secundario(c, text="Abrir PDF", width=100, height=32)
-        self.btn_abrir.grid(row=7, column=0, sticky="w", padx=(32, 8), pady=(6, 32))
+        self.btn_abrir.grid(row=8, column=0, sticky="w", padx=(32, 8), pady=(6, 32))
         self.btn_abrir.grid_remove()
 
     def _construir_resaltado(self, card):
@@ -1545,6 +1668,30 @@ class VistaCaja(ctk.CTkFrame):
         n = len(self.previa.resaltados)
         self.lbl_resaltados.configure(text=f"{n} resaltado{'s' if n != 1 else ''}" if n else "")
 
+    def _hora_cambiada(self):
+        self._mostrar_hora()
+        self.programar_vista_previa()
+
+    @staticmethod
+    def _aviso_hora(datos):
+        ubicacion = next((u for u in datos["horas"] if u), None)
+        if ubicacion is None or ubicacion["fecha"] is None:
+            return "No se encontró la fecha y hora (Date: …) en la cabecera de este PDF."
+        if not datos["fecha"]:
+            return "No se encontró el día de las transacciones (Del … al …) en este PDF."
+        return None
+
+    def _mostrar_hora(self):
+        # self._datos llega con la vista previa: así el PDF no se analiza en el hilo de la interfaz.
+        datos = self._datos
+        if datos is None:
+            self.selector_hora.mostrar()
+            return
+        aviso = self._aviso_hora(datos)
+        ubicacion = next((u for u in datos["horas"] if u), None)
+        self.selector_hora.mostrar(ubicacion["texto"] if ubicacion else "10:13 AM", fecha=datos["fecha"],
+                                   aviso=aviso)
+
     def elegir_pdf(self):
         ruta = self.app.pedir_pdf("Seleccionar Reporte de Caja")
         if ruta:
@@ -1558,6 +1705,8 @@ class VistaCaja(ctk.CTkFrame):
             self.app.avisar("Seleccione un PDF primero")
             return
         self.ruta_cargada = ruta
+        self._datos = None
+        self._mostrar_hora()
         self.previa.resaltados.clear()
         self._actualizar_resaltados()
         self.previa.mostrar_mensaje("Generando vista previa…")
@@ -1572,19 +1721,22 @@ class VistaCaja(ctk.CTkFrame):
         self._previa_pendiente = None
         if not self.ruta_cargada:
             return
-        ruta, perfil = self.ruta_cargada, self.app.perfil_actual()
+        ruta, perfil, hora = self.ruta_cargada, self.app.perfil_actual(), self.selector_hora.hora
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         # Los resaltados se componen sobre la imagen en la vista previa; acá no hace falta dibujarlos.
         self.app.renderizador.solicitar(
             "caja",
-            lambda: renderizar_pdf(construir_caja(ruta, perfil, comentario), ESCALA_PREVIA),
+            lambda: (renderizar_pdf(construir_caja(ruta, perfil, comentario, hora=hora), ESCALA_PREVIA),
+                     analizar_caja(ruta)),
             self._recibir_vista_previa)
 
     def _recibir_vista_previa(self, resultado, error):
         if error:
             self.previa.mostrar_mensaje(f"No se pudo generar la vista previa:\n{error}", aviso=True)
-        else:
-            self.previa.mostrar_paginas(*resultado)
+            return
+        paginas, self._datos = resultado
+        self.previa.mostrar_paginas(*paginas)
+        self._mostrar_hora()
 
     def _construir_pdf(self):
         """Valida el formulario y devuelve el PDF en bytes, o None si falta algo."""
@@ -1598,29 +1750,27 @@ class VistaCaja(ctk.CTkFrame):
         if perfil not in PERFILES:
             self.app.avisar("Seleccione un perfil valido")
             return None
+        hora = self.selector_hora.hora
         comentario = self.txt_comentarios.get("1.0", "end").strip()
         try:
-            return construir_caja(self.ruta_cargada, perfil, comentario, self.previa.resaltados)
+            aviso = self._aviso_hora(analizar_caja(self.ruta_cargada)) if hora else None
+            if aviso:
+                self.app.avisar(f"{aviso} Elige «Sin cambio» para firmarlo con la fecha y hora originales.")
+                return None
+            return construir_caja(self.ruta_cargada, perfil, comentario, self.previa.resaltados, hora)
         except Exception as e:
             self.app.mostrar_error("No se pudo generar el PDF", e)
             return None
-
-    def _nombre_archivo(self):
-        iniciales = obtener_iniciales(PERFILES[self.app.perfil_actual()]["nombre"])
-        return f"{iniciales} - {datetime.datetime.now():%Y%m%d}.pdf"
 
     def generar(self):
         datos = self._construir_pdf()
         if datos is None:
             return
-        destino = self.app.pedir_destino(self._nombre_archivo(), "Guardar reporte de caja como")
+        iniciales = obtener_iniciales(PERFILES[self.app.perfil_actual()]["nombre"])
+        nombre = f"{iniciales} - {datetime.datetime.now():%Y%m%d}.pdf"
+        destino = self.app.pedir_destino(nombre, "Guardar reporte de caja como")
         if destino:
             self.app.guardar_pdf(datos, destino, self.lbl_estado, self.btn_abrir)
-
-    def imprimir(self):
-        datos = self._construir_pdf()
-        if datos is not None:
-            self.app.imprimir(datos, self._nombre_archivo(), self.lbl_estado, self.btn_abrir)
 
 
 class App:
